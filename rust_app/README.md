@@ -26,6 +26,15 @@ Windows için GitHub Actions'taki **ScopeRec Rust Build And Test** çalışması
 
 Windows x64 dağıtımı C çalışma zamanını statik bağlar; ayrıca Visual C++ çalışma zamanı veya libusb DLL'si kurulması gerekmez. İş akışı üç EXE'nin gerçek içe aktarma tablosunu, x64 biçimini, GUI/konsol türünü ve simgesini denetler; sonucu paketteki `windows-package-check.json` dosyasına yazar. Bu denetimde kullanılan Python yalnızca derleme ortamındadır; uygulamanın çalışması için gerekmez.
 
+### Windows güvenlik uyarıları (imzasız uygulama)
+
+ScopeRec Rust ücretsiz bir proje olduğu için Windows programları kod imzalama sertifikasıyla imzalanmamıştır. Windows bu yüzden ilk açılışta uyarı verebilir:
+
+- **Windows 10 ve Akıllı Uygulama Denetimi kapalı Windows 11:** SmartScreen "Windows bilgisayarınızı korudu" uyarısı çıkarsa **Ek bilgi → Yine de çalıştır** seçin.
+- **Akıllı Uygulama Denetimi açık Windows 11:** Program "Yine de çalıştır" seçeneği olmadan engellenir. Çalıştırmak için Windows Güvenliği → Uygulama ve tarayıcı denetimi → **Akıllı Uygulama Denetimi ayarları** → **Kapalı** seçilmelidir. Telemetriyi kapatan araçlar (örneğin WinUtil'in **Telemetry - Disable** ayarı) bu özelliği de kapatır.
+
+Akıllı Uygulama Denetimi'ni kapatmak bilgisayarın tüm imzasız programlara karşı korumasını azaltır. Windows 11'in eski sürümlerinde bu özellik kapatıldıktan sonra Windows sıfırlanmadan yeniden açılamaz. Bu kararın sorumluluğu kullanıcıya aittir; yalnızca kaynağına güvendiğiniz programlar için yapın. İndirdiğiniz ZIP dosyasının SHA-256 değerini GitHub sürüm sayfasındaki değerle karşılaştırabilirsiniz (`certutil -hashfile ScopeRec-Rust-Windows.zip SHA256`).
+
 ## İlk kullanım ve grafik
 
 1. **Sanal cihaz** seçiliyken kanalları ve ölçümleri belirleyip **Başlat** düğmesine basın. Dosya da isteniyorsa başlamadan önce **CSV kaydı** seçin.
