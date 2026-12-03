@@ -882,6 +882,26 @@ PAIR_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*([-+]?(?:\d+\.?\d*|\.\d
 PLAIN_RE = re.compile(r"^\s*[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?(?:\s*[,;\t ]\s*[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)*\s*$")
 
 
+def light_palette():
+    pal = QtGui.QPalette()
+    colors = {
+        QtGui.QPalette.Window: "#f3f4f6", QtGui.QPalette.WindowText: "#111827",
+        QtGui.QPalette.Base: "#ffffff", QtGui.QPalette.AlternateBase: "#f9fafb",
+        QtGui.QPalette.Text: "#111827", QtGui.QPalette.Button: "#e5e7eb",
+        QtGui.QPalette.ButtonText: "#111827", QtGui.QPalette.ToolTipBase: "#ffffff",
+        QtGui.QPalette.ToolTipText: "#111827", QtGui.QPalette.Highlight: "#2563eb",
+        QtGui.QPalette.HighlightedText: "#ffffff", QtGui.QPalette.Link: "#1d4ed8",
+        QtGui.QPalette.PlaceholderText: "#6b7280", QtGui.QPalette.BrightText: "#dc2626",
+        QtGui.QPalette.Light: "#ffffff", QtGui.QPalette.Midlight: "#e5e7eb",
+        QtGui.QPalette.Mid: "#9ca3af", QtGui.QPalette.Dark: "#6b7280", QtGui.QPalette.Shadow: "#374151",
+    }
+    for role, color in colors.items():
+        pal.setColor(role, QtGui.QColor(color))
+    for role in (QtGui.QPalette.WindowText, QtGui.QPalette.Text, QtGui.QPalette.ButtonText):
+        pal.setColor(QtGui.QPalette.Disabled, role, QtGui.QColor("#9ca3af"))
+    return pal
+
+
 def parse_serial_values(text):
     result = {}
     for name, raw in PAIR_RE.findall(text):
@@ -1546,6 +1566,10 @@ class MainWindow(QtWidgets.QMainWindow):
             QComboBox::drop-down { width:22px; }
             QSpinBox, QDoubleSpinBox { min-height:26px; padding:3px 22px 3px 6px; }
         """
+        # Fusion follows the macOS appearance; force a light palette so "Açık" stays light in macOS dark mode.
+        if not hasattr(self, "_system_palette"):
+            self._system_palette = QtGui.QPalette(app.palette())
+        app.setPalette(light_palette() if name == "light" else self._system_palette)
         if name == "light":
             app.setStyleSheet(sizing)
             pg.setConfigOption("background", "w")
@@ -1981,10 +2005,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewer_events.clear()
         try:
             with open(path, newline="", encoding="utf-8-sig") as f:
-                sample = f.read(2048)
+                header_line = f.readline()
                 f.seek(0)
-                dialect = csv.Sniffer().sniff(sample, delimiters=";,")
-                rows = list(csv.reader(f, dialect))
+                # csv.Sniffer rejects ScopeRec's own files (the space in "2026-01-01 12:00:00"
+                # confuses it), so pick the delimiter from the header line instead.
+                delimiter = ";" if header_line.count(";") >= header_line.count(",") else ","
+                rows = list(csv.reader(f, delimiter=delimiter))
             if len(rows) < 2:
                 raise ValueError("CSV boş")
             header = rows[0]
