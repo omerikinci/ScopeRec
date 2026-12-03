@@ -40,8 +40,10 @@ pub enum Command {
     Mark(String),
     ResetStats,
     Options(LiveOptions),
-    Screenshot(PathBuf),
-    Raw(String),
+    /// The GUI's current connection settings travel with the command so an
+    /// unconnected worker opens the selected LAN/USB device, not a stale one.
+    Screenshot(Config, PathBuf),
+    Raw(Config, String),
     Shutdown,
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -136,6 +138,7 @@ struct Worker {
     client: Option<Box<dyn Instrument>>,
     config: Config,
     dialect: Dialect,
+    idn: String,
     recorder: Option<Recorder>,
     origin: Option<Instant>,
     active: bool,
@@ -163,6 +166,7 @@ impl Worker {
             client: None,
             config: Config::default(),
             dialect: Dialect::Siglent,
+            idn: String::new(),
             recorder: None,
             origin: None,
             active: false,
@@ -199,6 +203,7 @@ impl Worker {
             bail!("empty instrument identification");
         }
         self.dialect = self.config.dialect.detect(&id);
+        self.idn = id.clone();
         self.client = Some(client);
         self.retry = 0;
         let _ = self
@@ -210,6 +215,12 @@ impl Worker {
             format!("Bağlandı / Connected: {id}"),
         ));
         Ok(())
+    }
+    fn sync_connection(&mut self, config: Config) {
+        self.config.connection = config.connection;
+        self.config.address = config.address;
+        self.config.usb = config.usb;
+        self.config.dialect = config.dialect;
     }
     fn end(&mut self) {
         self.running = false;
@@ -264,8 +275,9 @@ impl Worker {
                 }
                 self.config = config;
                 self.cancel.store(false, Ordering::SeqCst);
-                if self.config.dialect != Dialect::Auto {
-                    self.dialect = self.config.dialect;
+                // Auto re-detects from the last *IDN? instead of keeping an old forced dialect.
+                if self.config.dialect != Dialect::Auto || !self.idn.is_empty() {
+                    self.dialect = self.config.dialect.detect(&self.idn);
                 }
                 let resumed = self.active;
                 if !resumed {
@@ -336,8 +348,9 @@ impl Worker {
                 "mark",
                 format!("İşaret / Mark: {note}"),
             )),
-            Command::Screenshot(path) => {
+            Command::Screenshot(config, path) => {
                 if self.client.is_none() {
+                    self.sync_connection(config);
                     self.connect()?;
                 }
                 if self.dialect != Dialect::Siglent {
@@ -351,8 +364,9 @@ impl Worker {
                 std::fs::write(&path, data)?;
                 let _ = self.tx.send(EngineEvent::Screenshot(path));
             }
-            Command::Raw(command) => {
+            Command::Raw(config, command) => {
                 if self.client.is_none() {
+                    self.sync_connection(config);
                     self.connect()?;
                 }
                 let response = if command.contains('?') {
@@ -418,13 +432,14 @@ impl Worker {
                 );
                 e.value = v.to_string();
                 self.event(e);
-            } else if !bad && let Some(start) = self.alarm.take() {
+            } else if !bad && self.alarm.take().is_some() {
+                // Logged when it happens (t stays monotonic); the band is [t - duration, t].
                 let mut e = Event::new(
-                    self.alarm_t,
+                    t,
                     "recovery",
                     format!("Normale döndü / Recovered: {}", self.config.limit_series),
                 );
-                e.duration = start.elapsed().as_secs_f64();
+                e.duration = (t - self.alarm_t).max(0.);
                 e.value = v.to_string();
                 self.event(e);
             }

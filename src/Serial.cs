@@ -169,7 +169,7 @@ class SerialLink : IDisposable
 static class SerialParse
 {
     static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
-    static readonly Regex Pair = new Regex(@"([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)(?![\dA-Za-z_:])");
+    static readonly Regex Pair = new Regex(@"([\p{L}_][\p{L}\p{Nd}_]*)\s*[:=]\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)(?![\p{L}\p{Nd}_:.])");
     static readonly Regex Plain = new Regex(@"^\s*[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?(\s*[,;\t ]\s*[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)*\s*$");
 
     // Satirdaki sayisal degerler:

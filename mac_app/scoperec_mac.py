@@ -152,12 +152,16 @@ def fmt_value(v, unit=""):
     if v is None or math.isnan(v) or math.isinf(v):
         return "—"
     av = abs(v)
+    if unit == "Hz" and av >= 1e6:
+        return f"{v / 1e6:.5g} MHz"
     if unit == "Hz" and av >= 1000:
         return f"{v / 1000:.5g} kHz"
     if unit == "V" and 0 < av < 1:
         return f"{v * 1000:.5g} mV"
     if unit == "s" and 0 < av < 1:
-        return f"{v * 1000:.5g} ms"
+        for scale, prefix in ((1e-3, "m"), (1e-6, "µ"), (1e-9, "n"), (1e-12, "p")):
+            if av >= scale or scale == 1e-12:
+                return f"{v / scale:.5g} {prefix}s"
     suffix = f" {unit}" if unit else ""
     return f"{v:.6g}{suffix}"
 
@@ -196,6 +200,7 @@ class ScpiClient:
         self.sock = socket.create_connection((host, port), timeout=timeout)
         self.sock.settimeout(timeout)
         self.lock = threading.Lock()
+        self.buf = bytearray()
 
     def close(self):
         try:
@@ -209,45 +214,23 @@ class ScpiClient:
 
     def read(self):
         with self.lock:
-            first = self.sock.recv(1)
-            if not first:
-                raise ScpiError("bağlantı kapandı")
-            data = bytearray(first)
-            if first == b"#":
-                nd = self.sock.recv(1)
-                data.extend(nd)
-                n = int(nd.decode("ascii", "ignore") or "0")
-                if 0 < n <= 9:
-                    digits = self._recv_exact(n)
-                    data.extend(digits)
-                    size = int(digits.decode("ascii", "ignore") or "0")
-                    data.extend(self._recv_exact(size))
-                    return bytes(data)
-            if first == b"B":
-                second = self.sock.recv(1)
-                data.extend(second)
-                if second == b"M":
-                    header = self._recv_exact(4)
-                    data.extend(header)
-                    size = int.from_bytes(data[2:6], "little", signed=False)
-                    if 1000 < size < 64000000:
-                        data.extend(self._recv_exact(size - 6))
-                        return bytes(data)
-            while not data.endswith(b"\n"):
-                chunk = self.sock.recv(4096)
-                if not chunk:
-                    break
-                data.extend(chunk)
-            return bytes(data)
+            return self._read_unlocked()
 
-    def _recv_exact(self, count):
-        buf = bytearray()
-        while len(buf) < count:
-            chunk = self.sock.recv(count - len(buf))
-            if not chunk:
-                raise ScpiError("eksik veri")
-            buf.extend(chunk)
-        return bytes(buf)
+    def _fill(self):
+        chunk = self.sock.recv(65536)
+        if not chunk:
+            raise ScpiError("bağlantı kapandı")
+        self.buf.extend(chunk)
+
+    def _need(self, count):
+        while len(self.buf) < count:
+            self._fill()
+
+    def _take(self, count):
+        self._need(count)
+        out = bytes(self.buf[:count])
+        del self.buf[:count]
+        return out
 
     def query(self, cmd):
         with self.lock:
@@ -256,41 +239,37 @@ class ScpiClient:
             return self._read_unlocked()
 
     def _read_unlocked(self):
-        first = self.sock.recv(1)
-        if not first:
-            raise ScpiError("bağlantı kapandı")
-        data = bytearray(first)
-        if first == b"#":
-            nd = self.sock.recv(1)
-            data.extend(nd)
-            n = int(nd.decode("ascii", "ignore") or "0")
-            if 0 < n <= 9:
-                digits = self._recv_exact(n)
-                data.extend(digits)
-                size = int(digits.decode("ascii", "ignore") or "0")
-                data.extend(self._recv_exact(size))
-                return bytes(data)
-        if first == b"B":
-            second = self.sock.recv(1)
-            data.extend(second)
-            if second == b"M":
-                header = self._recv_exact(4)
-                data.extend(header)
-                size = int.from_bytes(data[2:6], "little", signed=False)
-                if 1000 < size < 64000000:
-                    data.extend(self._recv_exact(size - 6))
-                    return bytes(data)
-        while not data.endswith(b"\n"):
-            chunk = self.sock.recv(4096)
-            if not chunk:
+        # Bytes are buffered per connection: a reply never swallows the start of the next one,
+        # and the newline that instruments send after a binary block is skipped here.
+        while True:
+            while self.buf[:1] in (b"\r", b"\n"):
+                del self.buf[:1]
+            if self.buf:
                 break
-            data.extend(chunk)
-        return bytes(data)
+            self._fill()
+        if self.buf[:1] == b"#":
+            self._need(2)
+            n = self.buf[1] - 48
+            if 1 <= n <= 9:
+                self._need(2 + n)
+                digits = bytes(self.buf[2:2 + n])
+                if digits.isdigit():
+                    return self._take(2 + n + int(digits))
+        if self.buf[:2] == b"BM" or (self.buf[:1] == b"B" and len(self.buf) < 2):
+            self._need(6)
+            if self.buf[:2] == b"BM":
+                size = int.from_bytes(self.buf[2:6], "little", signed=False)
+                if 1000 < size < 64000000:
+                    return self._take(size)
+        while b"\n" not in self.buf:
+            self._fill()
+        return self._take(self.buf.index(b"\n") + 1)
 
     def query_text(self, cmd):
         return self.query(cmd).decode("ascii", "replace").strip("\r\n\0 ")
 
     def clear(self):
+        self.buf.clear()
         self.sock.setblocking(False)
         try:
             while True:
@@ -492,6 +471,12 @@ class UsbTmcClient:
                         self._pending_read = False
                         return bytes(out)
                     break
+                while got < size:  # drop the rest of a stale multi-packet reply before the next header
+                    check_cancelled(self)
+                    chunk = bytes(self.ep_in.read(self.READ_PACKET, self.timeout_ms))
+                    if not chunk:
+                        break
+                    got += len(chunk)
                 stale += 1
                 if stale > 8:
                     raise ScpiError("USBTMC eski cevaplar temizlenemedi")
@@ -601,7 +586,9 @@ class SiglentDialect(Dialect):
     def measure(self, client, channel, codes):
         ask = codes[0] if len(codes) == 1 else "ALL"
         resp = client.query_text(f"C{channel}:PAVA? {ask}")
-        tail = resp.split(" ")[-1]
+        # "C1:PAVA RMS,1.20E+00V,PKPK,..." : drop the header, keep the whole value list even if it has spaces
+        head = resp.upper().find("PAVA")
+        tail = (resp[head + 4:] if head >= 0 else resp).strip().replace(" ", "")
         parts = [p.strip() for p in tail.split(",")]
         data = {}
         for i in range(0, len(parts) - 1, 2):
@@ -670,7 +657,8 @@ class Recorder:
         self.stem = str(Path(base_dir) / f"{safe_prefix}{datetime.now().strftime('%Y%m%d_%H%M%S')}")
         self.csv_file = open(self.stem + ".csv", "w", newline="", encoding="utf-8-sig")
         self.csv = csv.writer(self.csv_file, delimiter=";")
-        self.csv.writerow(["zaman", "t[s]"] + series_keys)
+        self.keys = list(series_keys)
+        self.csv.writerow(["zaman", "t[s]"] + self.keys)
         self.log_file = open(self.stem + "_log.txt", "w", encoding="utf-8")
         self.events_file = open(self.stem + "_olaylar.csv", "w", newline="", encoding="utf-8-sig")
         self.events = csv.writer(self.events_file, delimiter=";")
@@ -730,6 +718,46 @@ class ConnectionWorker(QtCore.QThread):
                 self.client = None
 
 
+def capture_screen(client, dialect, target):
+    """Screen dumps take several seconds; allow 15 s instead of the 3 s measurement timeout."""
+    sock = getattr(client, "sock", None)
+    old = sock.gettimeout() if sock else getattr(client, "timeout_ms", None)
+    try:
+        if sock:
+            sock.settimeout(15.0)
+        elif old is not None:
+            client.timeout_ms = 15000
+        data = client.query(dialect.screenshot_cmd)
+    finally:
+        if sock:
+            sock.settimeout(old)
+        elif old is not None:
+            client.timeout_ms = old
+    path = target + dialect.screenshot_ext
+    with open(path, "wb") as f:
+        f.write(data)
+    return path
+
+
+class ScreenshotWorker(QtCore.QThread):
+    """Takes a screen dump over the idle connection (connected, measurement not running)."""
+    log = QtCore.Signal(str)
+
+    def __init__(self, client, dialect_index, idn, target):
+        super().__init__()
+        self.client, self.dialect_index, self.idn, self.target = client, dialect_index, idn, target
+
+    def run(self):
+        try:
+            dialect = Dialect.pick(self.dialect_index, self.idn)
+            if not dialect.screenshot_cmd:
+                self.log.emit("Bu komut setinde osiloskop ekran kaydı desteklenmiyor")
+                return
+            self.log.emit(f"Osiloskop ekranı kaydedildi: {capture_screen(self.client, dialect, self.target)}")
+        except Exception as exc:
+            self.log.emit(f"Osiloskop ekranı alınamadı: {exc}")
+
+
 class MeasurementWorker(QtCore.QThread):
     sample = QtCore.Signal(float, dict)
     status = QtCore.Signal(str)
@@ -773,10 +801,8 @@ class MeasurementWorker(QtCore.QThread):
                         target = self.shot_request
                         self.shot_request = None
                         if self.dialect and self.dialect.screenshot_cmd:
-                            data = self.client.query(self.dialect.screenshot_cmd)
-                            with open(target + self.dialect.screenshot_ext, "wb") as f:
-                                f.write(data)
-                            self.log.emit(f"Osiloskop ekranı kaydedildi: {target + self.dialect.screenshot_ext}")
+                            path = capture_screen(self.client, self.dialect, target)
+                            self.log.emit(f"Osiloskop ekranı kaydedildi: {path}")
                         else:
                             self.log.emit("Bu komut setinde osiloskop ekran kaydı desteklenmiyor")
 
@@ -787,6 +813,8 @@ class MeasurementWorker(QtCore.QThread):
                         measured = self.dialect.measure(self.client, int(ch[1]), codes)
                         for code, value in zip(codes, measured):
                             values[f"{ch}_{code}"] = value
+                    if self.stop_event.is_set():
+                        break  # a pause mid-sample must not emit a partial row or a false limit event
                     self.sample.emit(time.monotonic() - start, values)
                     errors = 0
                     wait = max(0.04, self.config["interval_ms"] / 1000.0)
@@ -846,13 +874,15 @@ class SerialWorker(QtCore.QThread):
             buf = bytearray()
             while not self.stop_event.is_set():
                 while not self.outbox.empty():
-                    writer(self.outbox.get().encode("latin1", "replace"))
+                    writer(self.outbox.get().encode("utf-8", "replace"))
                 data = reader()
                 if data:
                     for b in data:
-                        if b in (10, 13):
+                        if b in (10, 13) or len(buf) >= 8192:
+                            if b not in (10, 13, 0):
+                                buf.append(b)
                             if buf:
-                                text = buf.decode("latin1", "replace")
+                                text = decode_serial(bytes(buf))
                                 buf.clear()
                                 self.line.emit(self.name, text)
                                 parsed = parse_serial_values(text)
@@ -873,13 +903,24 @@ class SerialWorker(QtCore.QThread):
 
     def _read_socket(self):
         try:
-            return self.handle.recv(4096)
+            data = self.handle.recv(4096)
         except socket.timeout:
             return b""
+        if not data:
+            raise ConnectionError("bağlantı kapandı")
+        return data
 
 
-PAIR_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)")
+# The number must end the value: "TIME:12:34:56", "0x1F" and "192.168.1.50" are not readings.
+PAIR_RE = re.compile(r"([^\W\d]\w*)\s*[:=]\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)(?![\w:.])")
 PLAIN_RE = re.compile(r"^\s*[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?(?:\s*[,;\t ]\s*[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)*\s*$")
+
+
+def decode_serial(raw):
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin1", "replace")
 
 
 def light_palette():
@@ -1019,6 +1060,8 @@ class MainWindow(QtWidgets.QMainWindow):
         ensure_gui_garbage_collection()
         self.setWindowTitle(APP_NAME)
         self.resize(1440, 900)
+        self.setAcceptDrops(True)
+        self.serial_t0 = None
         self.settings_path = Path.home() / ".scoperec_mac.json"
         self.series = {}
         self.curves = {}
@@ -1052,6 +1095,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.record_dir = str(Path.cwd() / "kayitlar")
         self._build_ui()
         self._load_settings()
+        self._refresh_limit_series()
         self._apply_theme(self.theme.currentData())
         self.ui_timer = QtCore.QTimer(self)
         self.ui_timer.timeout.connect(self._refresh_stats)
@@ -1168,6 +1212,9 @@ class MainWindow(QtWidgets.QMainWindow):
         dir_row.addWidget(self.dir_button)
         self.limit_check = QtWidgets.QCheckBox("Limit kontrolü")
         self.limit_series = QtWidgets.QComboBox()
+        for cb in self.channel_checks:
+            cb.toggled.connect(self._refresh_limit_series)
+        self.param_list.itemChanged.connect(self._refresh_limit_series)
         self.low_limit = QtWidgets.QLineEdit()
         self.high_limit = QtWidgets.QLineEdit()
         form.addRow("Test adı", self.test_name)
@@ -1508,6 +1555,8 @@ class MainWindow(QtWidgets.QMainWindow):
             control.setEnabled(enabled)
 
     def toggle_instrument(self):
+        if self._screenshot_busy():
+            return
         if self.worker:
             self.pause_measure()
             return
@@ -1642,7 +1691,32 @@ class MainWindow(QtWidgets.QMainWindow):
                 out.append(item.data(QtCore.Qt.UserRole))
         return out
 
+    def _clock(self):
+        """Plot time: the test clock (it keeps running while the scope is paused), or a
+        free-running clock for serial data shown before any test is started."""
+        if self.test_active:
+            return time.monotonic() - self.test_started_at
+        if self.serial_t0 is None:
+            self.serial_t0 = time.monotonic()
+        return time.monotonic() - self.serial_t0
+
+    def _refresh_limit_series(self, *_):
+        # Offer the series that the next test will measure, so the limit can be set up before Start.
+        if self.test_active or not hasattr(self, "limit_series"):
+            return
+        keep = self.limit_series.currentText()
+        self.limit_series.blockSignals(True)
+        self.limit_series.clear()
+        for ch in self.selected_channels():
+            for code in self.selected_params():
+                self.limit_series.addItem(f"{ch}_{code}")
+        index = self.limit_series.findText(keep)
+        self.limit_series.setCurrentIndex(index if index >= 0 else 0)
+        self.limit_series.blockSignals(False)
+
     def _prepare_series(self):
+        keep_limit = self.limit_series.currentText()
+        self.serial_t0 = None
         self.series.clear()
         self.curves.clear()
         self.plot_revisions.clear()
@@ -1661,6 +1735,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._add_legend_item(self.plot_legend, key, f"{ch} - {code} [{PARAM_UNITS.get(code, '')}]", color)
                 self.limit_series.addItem(key)
                 idx += 1
+        keep_index = self.limit_series.findText(keep_limit)
+        if keep_index >= 0:
+            self.limit_series.setCurrentIndex(keep_index)
         self.stats_table.setRowCount(len(self.series))
         for row, key in enumerate(self.series):
             label = QtWidgets.QTableWidgetItem(self._series_swatch(self.series[key].color), key)
@@ -1668,8 +1745,11 @@ class MainWindow(QtWidgets.QMainWindow):
             for col in range(1, 5):
                 self.stats_table.setItem(row, col, QtWidgets.QTableWidgetItem("—"))
 
+    def _screenshot_busy(self):
+        return bool(getattr(self, "screenshot_worker", None) and self.screenshot_worker.isRunning())
+
     def start_measure(self):
-        if self.worker or self.connection_worker or self._ending_test or self._closing:
+        if self.worker or self.connection_worker or self._ending_test or self._closing or self._screenshot_busy():
             return
         if self.connection_mode() == "LAN" and not self.address.text().strip():
             QtWidgets.QMessageBox.warning(self, APP_NAME, "Osiloskop IP adresini girin.")
@@ -1789,7 +1869,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 ordered_values.append(value)
         self.dirty_plot = True
         if self.recorder:
-            self.recorder.row(t, [values.get(k, math.nan) for k in self.series.keys()])
+            # Only the columns in the CSV header; serial series added later are logged separately.
+            self.recorder.row(t, [values.get(k, math.nan) for k in self.recorder.keys])
         self._check_limit(t, values)
 
     def _check_limit(self, t, values):
@@ -1804,17 +1885,15 @@ class MainWindow(QtWidgets.QMainWindow):
             self.out_since = t
             self.violation_count += 1
             msg = f"LİMİT DIŞI {key} = {fmt_value(value, self.series.get(key, Series(key, '', '')).unit)}"
-            self.append_log(msg)
+            self.append_log(msg, t)
             if self.recorder:
-                self.recorder.log(t, msg)
                 self.recorder.event(t, "limit disi", value)
             QtWidgets.QApplication.beep()
         elif not bad and self.out_of_limit:
             self.out_of_limit = False
             msg = f"Normale döndü {key}; süre {t - self.out_since:.1f} s"
-            self.append_log(msg)
+            self.append_log(msg, t)
             if self.recorder:
-                self.recorder.log(t, msg)
                 self.recorder.event(t, "normale dondu", value, f"{t - self.out_since:.2f}")
 
     def _refresh_stats(self):
@@ -1898,34 +1977,39 @@ class MainWindow(QtWidgets.QMainWindow):
         self.plot.setXRange(0, max(5, last), padding=0.02)
         self.plot.enableAutoRange(axis="y", enable=True)
 
-    def append_log(self, text):
+    def append_log(self, text, t=None):
         line = f"{datetime.now().strftime('%H:%M:%S')}  {text}"
         self.log.append(line)
         if self.recorder:
-            self.recorder.log(0, text)
+            self.recorder.log(self.current_t if t is None else t, text)
 
     def add_mark(self):
         text, ok = QtWidgets.QInputDialog.getText(self, "İşaret", "Not:")
         if not ok:
             return
-        t = 0.0
-        if self.series:
-            t = max((s.times[-1] for s in self.series.values() if s.times), default=0.0)
+        t = self._clock()
         line = pg.InfiniteLine(t, angle=90, pen=pg.mkPen("#60a5fa", style=QtCore.Qt.DashLine))
         self.plot.addItem(line)
         self.mark_lines.append(line)
         msg = f"İŞARET: {text} (t={t:.2f}s)"
-        self.append_log(msg)
+        self.append_log(msg, t)
         if self.recorder:
             self.recorder.event(t, "isaret", math.nan, text)
 
     def save_scope_screen(self):
-        if not self.worker:
+        if not self.worker and not self.idle_client:
             QtWidgets.QMessageBox.information(self, APP_NAME, "Önce osiloskopa bağlanın.")
+            return
+        if self._screenshot_busy():
             return
         base = str(Path(self.dir_label.text()) / f"scope_screen_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
         Path(self.dir_label.text()).mkdir(parents=True, exist_ok=True)
-        self.worker.request_screenshot(base)
+        if self.worker:
+            self.worker.request_screenshot(base)
+            return
+        self.screenshot_worker = ScreenshotWorker(self.idle_client, self.dialect.currentIndex(), self.instrument_id, base)
+        self.screenshot_worker.log.connect(self.append_log)
+        self.screenshot_worker.start()
 
     def save_chart_image(self):
         Path(self.dir_label.text()).mkdir(parents=True, exist_ok=True)
@@ -1949,13 +2033,28 @@ class MainWindow(QtWidgets.QMainWindow):
             del self.serial_workers[name]
             state["connect"].setText("Bağlan")
             return
-        worker = SerialWorker(name, state["port"].currentText().strip(), int(state["baud"].currentText()))
+        try:
+            baud = int(state["baud"].currentText().strip())
+            if baud <= 0:
+                raise ValueError
+        except ValueError:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, "Geçerli bir baud hızı girin.")
+            return
+        worker = SerialWorker(name, state["port"].currentText().strip(), baud)
         worker.line.connect(self.on_serial_line)
+        worker.finished.connect(lambda n=name, w=worker, st=state: self._serial_finished(n, w, st))
         worker.values.connect(self.on_serial_values)
         worker.status.connect(self.append_log)
         self.serial_workers[name] = worker
         state["connect"].setText("Kes")
         worker.start()
+
+    def _serial_finished(self, name, worker, state):
+        # The worker stopped by itself (port missing, cable pulled, TCP peer closed): free the slot.
+        if self.serial_workers.get(name) is worker:
+            del self.serial_workers[name]
+            state["connect"].setText("Bağlan")
+        worker.deleteLater()
 
     def send_serial(self, name, state):
         text = state["send"].text()
@@ -1971,15 +2070,20 @@ class MainWindow(QtWidgets.QMainWindow):
         if state:
             state["text"].append(f"{datetime.now().strftime('%H:%M:%S')}  {text}")
         if self.recorder:
-            tag = name.replace(" ", "").lower()
+            # Same layout as the Windows and Rust apps: <stem>_seri.txt, _seri2.txt, _seri3.txt
+            # with "clock<TAB>t[s]<TAB>line", so every viewer can open it.
+            number = name.split()[-1]
+            tag = "seri" if number == "1" else f"seri{number}"
+            t = self._clock()
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
             with open(self.recorder.stem + f"_{tag}.txt", "a", encoding="utf-8") as f:
-                f.write(f"{now_stamp()}\t{text}\n")
+                f.write(f"{stamp}\t{t:.3f}\t{text}\n")
 
     def on_serial_values(self, name, values):
         state = self.serial_logs.get(name)
         if not state or not state["plot"].isChecked():
             return
-        t = max((s.times[-1] for s in self.series.values() if s.times), default=0.0)
+        t = self._clock()
         for key, value in values.items():
             full = f"{name}_{key}"
             if full not in self.series:
@@ -1991,6 +2095,19 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._add_legend_item(self.plot_legend, full, full, color)
             self.series[full].add(t, value)
             self.dirty_plot = True
+
+    def dragEnterEvent(self, event):
+        if any(u.toLocalFile().lower().endswith(".csv") for u in event.mimeData().urls()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        for url in event.mimeData().urls():
+            path = url.toLocalFile()
+            if path.lower().endswith(".csv"):
+                self.right_tabs.setCurrentIndex(self.right_tabs.count() - 1)
+                self.load_recording(path)
+                event.acceptProposedAction()
+                return
 
     def open_recording(self):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Kayıt aç", self.dir_label.text(), "CSV (*.csv);;All files (*)")
@@ -2015,15 +2132,26 @@ class MainWindow(QtWidgets.QMainWindow):
                 raise ValueError("CSV boş")
             header = rows[0]
             t_idx = 1 if len(header) > 1 else 0
+            # Columns by position: duplicate or empty (trailing delimiter) headers must not merge lists.
+            columns = []
+            seen = {}
+            for i, h in enumerate(header[2:], 2):
+                name = h.strip()
+                if not name:
+                    continue
+                seen[name] = seen.get(name, 0) + 1
+                columns.append((i, name if seen[name] == 1 else f"{name} ({seen[name]})"))
             xs = []
-            ys = {h: [] for h in header[2:]}
+            ys = {name: [] for _, name in columns}
             for row in rows[1:]:
                 if len(row) <= t_idx:
                     continue
                 t = safe_float(row[t_idx])
+                if not math.isfinite(t):
+                    continue  # comment or broken row; a NaN time would break the cursor search
                 xs.append(t)
-                for i, h in enumerate(header[2:], 2):
-                    ys[h].append(safe_float(row[i]) if i < len(row) else math.nan)
+                for i, name in columns:
+                    ys[name].append(safe_float(row[i]) if i < len(row) else math.nan)
             for i, (key, vals) in enumerate(ys.items()):
                 color = COLORS[i % len(COLORS)]
                 curve = self.viewer_plot.plot(xs, vals, pen=pg.mkPen(color, width=1), antialias=False, name=key)

@@ -32,7 +32,7 @@ Kaynak koddan derlemek için Windows'ta `build.bat` dosyasını çalıştırın.
 - CSV kaydı (varsayılan `kayitlar` klasörüne; **Kayıt yeri…** ile konum ve klasör adı test başlamadan seçilebilir)
 - **Osiloskop ekranını kaydet**: osiloskobun kendi ekranındaki görüntüyü resim olarak kaydeder (yalnızca Siglent)
 - Türkçe / İngilizce arayüz ve açık / koyu tema (üst çubuktaki listelerden); olay listesinde sorunlar kırmızı, işaretler mavi, düzelmeler yeşil
-- Grafiği temizleme (onay sorar; CSV kayıtlarına dokunmaz) ve tüm ayarları varsayılana döndürme
+- Grafiği temizleme (CSV kayıtlarına dokunmaz) ve tüm ayarları varsayılana döndürme
 - Grafikte fare tekerleğiyle zamanda, Ctrl+tekerlekle değer ekseninde yakınlaştırma; çift tık sıfırlar. **Canlı**, ileri / geri, **Tüm zaman** ve **Y otomatik** düğmeleriyle geçmişte daha akıcı gezilir. Fare altındaki anın değeri imlecin yanında görünür
 - **Test adı**: üst çubukta, Kayıt yeri düğmesinin yanındaki kutuya yazılan ad kayıt dosyalarının başına eklenir (`TEST7 15A_<tarih>.csv`)
 - **İşaret koy**: o ana notuyla işaret bırakır; olay listesine ve log dosyasına yazılır, grafikte dikey çizgi olur, ScopeView'da olay olarak görünür

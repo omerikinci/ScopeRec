@@ -352,3 +352,71 @@ fn engine_shutdown_cancels_blocked_connection() {
     drop(engine);
     assert!(start.elapsed() < Duration::from_secs(1));
 }
+
+#[test]
+fn terminal_command_before_connect_uses_selected_lan_device() {
+    let server = SimServer::start(
+        "127.0.0.1:0",
+        SimConfig {
+            brand: Dialect::Rigol,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let engine = Engine::new(engine::shared_run());
+    let cfg = Config {
+        connection: Connection::Lan,
+        address: server.address.to_string(),
+        ..Default::default()
+    };
+    engine.send(Command::Raw(cfg, "*IDN?".into()));
+    let connected = wait(&engine, |e| matches!(e, EngineEvent::Connected(..)));
+    assert!(
+        matches!(connected, EngineEvent::Connected(ref id, Dialect::Rigol) if id.contains("RIGOL"))
+    );
+    let reply = wait(
+        &engine,
+        |e| matches!(e, EngineEvent::Log(e) if e.kind == "scpi"),
+    );
+    assert!(matches!(reply, EngineEvent::Log(ref e) if e.text.contains("RIGOL")));
+}
+
+#[test]
+fn limit_recovery_is_logged_at_the_time_it_happens() {
+    let server = SimServer::start("127.0.0.1:0", Default::default()).unwrap();
+    let cfg = Config {
+        connection: Connection::Lan,
+        address: server.address.to_string(),
+        interval_ms: 40,
+        limit: true,
+        limit_series: "C1_RMS".into(),
+        high: Some(0.5),
+        ..Default::default()
+    };
+    let engine = Engine::new(engine::shared_run());
+    engine.send(Command::Start(cfg.clone()));
+    let EngineEvent::Log(limit) = wait(
+        &engine,
+        |e| matches!(e, EngineEvent::Log(e) if e.kind == "limit"),
+    ) else {
+        unreachable!()
+    };
+    for _ in 0..3 {
+        wait(&engine, |e| matches!(e, EngineEvent::Sample { .. }));
+    }
+    engine.send(Command::Options(engine::LiveOptions {
+        high: Some(100.),
+        ..(&cfg).into()
+    }));
+    let EngineEvent::Log(recovery) = wait(
+        &engine,
+        |e| matches!(e, EngineEvent::Log(e) if e.kind == "recovery"),
+    ) else {
+        unreachable!()
+    };
+    assert!(recovery.t > limit.t);
+    assert!((recovery.duration - (recovery.t - limit.t)).abs() < 1e-9);
+    assert!((recovery.span().0 - limit.t).abs() < 1e-9);
+    engine.send(Command::End);
+    wait(&engine, |e| matches!(e, EngineEvent::Ended { .. }));
+}

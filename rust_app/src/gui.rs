@@ -85,7 +85,8 @@ impl PlotState {
 struct PlotOptions {
     en: bool,
     clock: Option<f64>,
-    limits: Option<(Option<f64>, Option<f64>)>,
+    /// Limit lines and the unit they belong to; drawn only on a chart showing that unit.
+    limits: Option<(String, Option<f64>, Option<f64>)>,
 }
 fn plot_view(
     ui: &mut egui::Ui,
@@ -334,10 +335,11 @@ fn plot_view(
         let bounds = p.plot_bounds();
         let bmin = bounds.min();
         let bmax = bounds.max();
-        for event in events
-            .iter()
-            .filter(|e| e.t <= bmax[0] && e.t + e.duration >= bmin[0])
-        {
+        for event in events.iter().filter(|e| {
+            let (a, b) = e.span();
+            a <= bmax[0] && b >= bmin[0]
+        }) {
+            let (a, b) = event.span();
             if event.kind == "mark" {
                 p.vline(VLine::new(&event.text, event.t).color(Color32::from_rgb(109, 155, 208)));
             } else if event.duration > 0.
@@ -346,19 +348,16 @@ fn plot_view(
                 p.polygon(
                     Polygon::new(
                         &event.text,
-                        vec![
-                            [event.t, bmin[1]],
-                            [event.t + event.duration, bmin[1]],
-                            [event.t + event.duration, bmax[1]],
-                            [event.t, bmax[1]],
-                        ],
+                        vec![[a, bmin[1]], [b, bmin[1]], [b, bmax[1]], [a, bmax[1]]],
                     )
                     .fill_color(Color32::from_rgba_unmultiplied(190, 65, 76, 30))
                     .stroke(egui::Stroke::NONE),
                 );
             }
         }
-        if let Some((low, high)) = limits {
+        if let Some((unit, low, high)) = limits
+            && unit == state.unit
+        {
             for v in [low, high].into_iter().flatten() {
                 p.hline(
                     HLine::new("Limit", v)
@@ -500,6 +499,7 @@ pub struct ScopeApp {
     analysis_key: String,
     analysis_low: Option<f64>,
     analysis_high: Option<f64>,
+    analysis_limits: Option<(String, Option<f64>, Option<f64>)>,
     event_filter: String,
     last_save: Instant,
     live_options: Option<engine::LiveOptions>,
@@ -582,6 +582,7 @@ impl ScopeApp {
             analysis_key: String::new(),
             analysis_low: None,
             analysis_high: None,
+            analysis_limits: None,
             event_filter: String::new(),
             last_save: Instant::now(),
             live_options: None,
@@ -635,6 +636,24 @@ impl ScopeApp {
         style.interaction.resize_grab_radius_corner = 16.;
         ctx.set_style(style);
     }
+    /// Current test time, for events raised by the GUI itself.
+    fn now(&self) -> f64 {
+        if self.test_active {
+            self.shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .origin
+                .elapsed()
+                .as_secs_f64()
+        } else {
+            self.series
+                .values()
+                .filter_map(|s| s.points.back().map(|p| p[0]))
+                .fold(0., f64::max)
+        }
+    }
+    /// Logs an engine event. Only "error" events from the measurement loop mean the
+    /// instrument link was lost; command errors go through `push_log`.
     fn log(&mut self, event: Event) {
         if event.kind == "error" {
             self.connected = false;
@@ -650,6 +669,9 @@ impl ScopeApp {
                 platform::beep();
             }
         }
+        self.push_log(event);
+    }
+    fn push_log(&mut self, event: Event) {
         self.logs.push_back(format!(
             "{}  {}",
             chrono::Local::now().format("%H:%M:%S"),
@@ -753,7 +775,8 @@ impl ScopeApp {
                 EngineEvent::Error(e) => {
                     self.busy = false;
                     self.error = Some(e.clone());
-                    self.log(Event::new(0., "error", e));
+                    let t = self.now();
+                    self.push_log(Event::new(t, "error", e));
                 }
                 EngineEvent::Closed => {
                     self.running = false;
@@ -833,6 +856,7 @@ impl ScopeApp {
             match result {
                 Ok(r) => {
                     self.analysis_key = r.series.keys().next().cloned().unwrap_or_default();
+                    self.analysis_limits = None;
                     self.viewer_plot.all(r.duration);
                     self.viewer = Some(r);
                     self.tab = 2;
@@ -890,7 +914,10 @@ impl ScopeApp {
                     {
                         continue;
                     }
-                    if path.to_string_lossy().contains("seri") {
+                    if path
+                        .file_name()
+                        .is_some_and(|n| n.to_string_lossy().contains("seri"))
+                    {
                         r.add_serial(path)?;
                     } else {
                         r.add_events(path)?;
@@ -1027,13 +1054,18 @@ impl ScopeApp {
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label(tr(en, "Komut seti", "Dialect"));
-                egui::ComboBox::from_id_salt("dialect")
-                    .selected_text(self.config.dialect.label())
-                    .show_ui(ui, |ui| {
-                        for d in Dialect::ALL {
-                            ui.selectable_value(&mut self.config.dialect, d, d.label());
-                        }
-                    });
+                ui.add_enabled_ui(
+                    !self.running && !self.busy && !self.connected && !self.test_active,
+                    |ui| {
+                        egui::ComboBox::from_id_salt("dialect")
+                            .selected_text(self.config.dialect.label())
+                            .show_ui(ui, |ui| {
+                                for d in Dialect::ALL {
+                                    ui.selectable_value(&mut self.config.dialect, d, d.label());
+                                }
+                            });
+                    },
+                );
                 ui.label(tr(en, "Aralık", "Interval"));
                 ui.add(
                     egui::DragValue::new(&mut self.config.interval_ms)
@@ -1269,7 +1301,8 @@ impl ScopeApp {
                             .set_file_name("oscilloscope.bmp")
                             .save_file()
                     {
-                        self.engine.send(Command::Screenshot(p));
+                        self.engine
+                            .send(Command::Screenshot(self.config.clone(), p));
                     }
                     if ui.button(tr(en, "Grafik PNG…", "Chart PNG…")).clicked() {
                         self.export(false);
@@ -1284,7 +1317,8 @@ impl ScopeApp {
                     ui.collapsing(tr(en, "SCPI terminali", "SCPI terminal"), |ui| {
                         ui.text_edit_singleline(&mut self.scpi);
                         if ui.button(tr(en, "Gönder", "Send")).clicked() {
-                            self.engine.send(Command::Raw(self.scpi.clone()));
+                            self.engine
+                                .send(Command::Raw(self.config.clone(), self.scpi.clone()));
                         }
                     });
                     ui.collapsing(tr(en, "Gelişmiş", "Advanced"), |ui| {
@@ -1520,7 +1554,11 @@ impl ScopeApp {
                 en,
                 clock: None,
                 limits: if self.config.limit {
-                    Some((self.config.low, self.config.high))
+                    Some((
+                        crate::model::unit(&self.config.limit_series),
+                        self.config.low,
+                        self.config.high,
+                    ))
                 } else {
                     None
                 },
@@ -1588,6 +1626,14 @@ impl ScopeApp {
                 .clicked()
             {
                 recording.analyze(&self.analysis_key, self.analysis_low, self.analysis_high);
+                // Serial curves use the secondary axis, so their limits are not drawn.
+                self.analysis_limits = recording
+                    .series
+                    .get(&self.analysis_key)
+                    .filter(|s| {
+                        !s.serial && (self.analysis_low, self.analysis_high) != (None, None)
+                    })
+                    .map(|s| (s.unit.clone(), self.analysis_low, self.analysis_high));
             }
         });
         egui::TopBottomPanel::bottom("viewer_events")
@@ -1623,9 +1669,10 @@ impl ScopeApp {
                             .clicked()
                         {
                             let w = event.duration.max(10.);
+                            let start = event.span().0;
                             self.viewer_plot.follow = false;
                             self.viewer_plot.request =
-                                Some(((event.t - w * 0.2).max(0.), event.t + w * 1.2));
+                                Some(((start - w * 0.2).max(0.), start + w * 1.2));
                         }
                     }
                 });
@@ -1639,7 +1686,7 @@ impl ScopeApp {
             PlotOptions {
                 en,
                 clock: recording.start_clock,
-                limits: None,
+                limits: self.analysis_limits.clone(),
             },
         );
     }
@@ -1921,7 +1968,7 @@ mod tests {
                         PlotOptions {
                             en: frame % 2 == 0,
                             clock: None,
-                            limits: Some((Some(0.002), Some(0.006))),
+                            limits: Some(("V".into(), Some(0.002), Some(0.006))),
                         },
                     );
                 });

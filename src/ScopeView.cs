@@ -124,7 +124,7 @@ class Recording
 
     // ---- seri port kaydi (ScopeRec'in yazdigi "saat <sekme> t <sekme> satir" dosyasi) ----
 
-    class SerKey { public List<double> T = new List<double>(), V = new List<double>(); }
+    class SerKey { public List<double> T = new List<double>(), V = new List<double>(); public List<int> Line = new List<int>(); }
 
     static List<string> ReadSerial(string path, Dictionary<string, SerKey> keys, List<double> lineTimes, out DateTime firstClock, out bool hasClock)
     {
@@ -149,7 +149,7 @@ class Recording
                 {
                     SerKey k;
                     if (!keys.TryGetValue(p.Key, out k)) { if (keys.Count >= 32) continue; k = new SerKey(); keys[p.Key] = k; order.Add(p.Key); }
-                    k.T.Add(t); k.V.Add(p.Value);
+                    k.T.Add(t); k.V.Add(p.Value); k.Line.Add(lineTimes.Count - 1);
                 }
             }
         }
@@ -222,13 +222,9 @@ class Recording
         {
             SerKey k = keys[name];
             double[] v = new double[times.Count];
-            int j = 0;
-            for (int i = 0; i < times.Count; i++)
-            {
-                // ayni satirdan gelen deger ayni t'yi tasir
-                while (j < k.T.Count && k.T[j] < times[i]) j++;
-                v[i] = j < k.T.Count && k.T[j] == times[i] ? k.V[j] : double.NaN;
-            }
+            for (int i = 0; i < v.Length; i++) v[i] = double.NaN;
+            // her deger geldigi satira yazilir; ayni t'yi tasiyan iki satir birbirine karismaz
+            for (int j = 0; j < k.Line.Count; j++) v[k.Line[j]] = k.V[j];
             r.AddColumn(name, v);
         }
         return r;
@@ -314,12 +310,14 @@ static class EventFile
         List<Ev> list = new List<Ev>();
         string[] lines = File.ReadAllLines(path, Encoding.UTF8);
         if (lines.Length == 0) return list;
-        char sep = Recording.DetectSep(lines[0]);
-        string src = System.IO.Path.GetFileName(path).EndsWith(".txt", StringComparison.OrdinalIgnoreCase) ? "log" : Ui.S("olay dosyası", "event file");
+        bool isLog = System.IO.Path.GetFileName(path).EndsWith(".txt", StringComparison.OrdinalIgnoreCase);
+        // _log.txt her zaman sekmeyle ayrik; ilk satirdaki dosya adinda ';' olabilir, bu yuzden ayirici tahmin edilmez
+        char sep = isLog ? '\t' : Recording.DetectSep(lines[0]);
+        string src = isLog ? "log" : Ui.S("olay dosyası", "event file");
         Ev open = null;
         foreach (string line in lines)
         {
-            string[] f = line.Split(sep);
+            string[] f = isLog ? line.Split(new[] { sep }, 3) : line.Split(sep);
             if (f.Length < 3) continue;
             double t = Recording.Num(f[1].Trim(), sep == '\t' ? ';' : sep);
             if (double.IsNaN(t)) continue; // baslik satiri
@@ -329,7 +327,13 @@ static class EventFile
             bool end = low.StartsWith("normale d") || low.StartsWith("back to normal");
             if (end)
             {
-                if (open != null) { open.Dur = t - open.T; open = null; }
+                if (open != null)
+                {
+                    // olay dosyasindaki sure[s] sutunu varsa onu kullan (kayit bunu olcum saatiyle yazar)
+                    double d = f.Length > 4 ? Recording.Num(f[4].Trim(), sep) : double.NaN;
+                    open.Dur = !double.IsNaN(d) && d > 0 ? d : t - open.T;
+                    open = null;
+                }
                 continue;
             }
             Ev e = new Ev();
@@ -954,11 +958,18 @@ class ViewerForm : Form
         return unit.Length > 0 ? "[" + unit + "]" : Ui.S("seri port değerleri", "serial values");
     }
 
-    static Color SeriesColor(string name, int index)
+    Color SeriesColor(string name, int index)
     {
         // "C1 RMS" gibi adlarda kanal rengi; ayni kanaldan birden cok seri varsa sirayla farkli tonlar
         Color[] extra = { Color.FromArgb(120, 144, 220), Color.FromArgb(230, 140, 0), Color.FromArgb(160, 110, 200), Color.FromArgb(120, 170, 60) };
-        if (index < 4 && name.Length >= 2 && name[0] == 'C' && name[1] >= '1' && name[1] <= '4' && index == 0) return Ui.Th.Chan[name[1] - '1'];
+        if (index < 4 && name.Length >= 2 && name[0] == 'C' && name[1] >= '1' && name[1] <= '4')
+        {
+            // her seri kendi kanal rengini alir; ayni kanal daha once kullanildiysa sirali tona gecilir
+            Color own = Ui.Th.Chan[name[1] - '1'];
+            bool taken = false;
+            foreach (Series other in chart.Series) if (other.Color == own) taken = true;
+            if (!taken) return own;
+        }
         return index < 4 ? Ui.Th.Chan[index] : extra[index % extra.Length];
     }
 
@@ -976,7 +987,7 @@ class ViewerForm : Form
                 if (lo < 0 || V[j] < V[lo]) lo = j;
                 if (hi < 0 || V[j] > V[hi]) hi = j;
             }
-            if (lo < 0) continue;
+            if (lo < 0) { x.Add(ToX(rec.T[i])); y.Add(double.NaN); continue; } // gecersiz olcum ya da duraklama: cizgide bosluk (ScopeRec ile ayni)
             int a = Math.Min(lo, hi), b = Math.Max(lo, hi);
             x.Add(ToX(rec.T[a])); y.Add(V[a]);
             if (b != a) { x.Add(ToX(rec.T[b])); y.Add(V[b]); }

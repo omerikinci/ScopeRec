@@ -98,7 +98,9 @@ static class Fmt
         if (double.IsNaN(x) || double.IsInfinity(x)) return "";
         if (x == 0) return "0";
         int dec = digits - 1 - (int)Math.Floor(Math.Log10(Math.Abs(x)));
-        decimal d = dec > 28 ? 0m : Math.Round((decimal)x, Math.Max(dec, 0));
+        // decimal holds at most ~7.9e28; very large (e.g. serial "x=1e30") or tiny values keep exponent notation
+        if (Math.Abs(x) >= 1e15 || dec > 28) return x.ToString("G" + digits, Cur);
+        decimal d = Math.Round((decimal)x, Math.Max(dec, 0));
         return d.ToString("0.############################", Cur);
     }
 
@@ -112,8 +114,8 @@ static class Fmt
 
     public static string Span(double sec)
     {
-        TimeSpan t = TimeSpan.FromSeconds(sec);
-        return string.Format("{0:00}:{1:00}:{2:00}", (int)t.TotalHours, t.Minutes, t.Seconds);
+        TimeSpan t = TimeSpan.FromSeconds(Math.Abs(sec));
+        return (sec < 0 ? "-" : "") + string.Format("{0:00}:{1:00}:{2:00}", (int)t.TotalHours, t.Minutes, t.Seconds);
     }
 }
 

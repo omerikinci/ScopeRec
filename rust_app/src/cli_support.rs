@@ -3,7 +3,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
 use scoperec::{
     model::{Dialect, unit},
     protocol,
-    transport::{Cancel, Instrument},
+    transport::{self, Cancel, Instrument},
 };
 use std::{
     io::{Read, Write},
@@ -336,8 +336,10 @@ impl Session {
                     }
                     result?;
                 } else if line.contains('?') || line.eq_ignore_ascii_case("SCDP") {
-                    let data = self.client.query(line)?;
-                    write_reply(&mut *out, line, &data)?;
+                    // Forward the reply with its original framing (block header, raw BMP).
+                    self.client.write(line)?;
+                    let data = self.client.read()?;
+                    write_reply(&mut *out, &data)?;
                 } else {
                     self.client.write(line)?;
                 }
@@ -436,17 +438,18 @@ pub fn reader(mut input: impl Read + Send + 'static, cancel: Cancel) -> Receiver
     });
     rx
 }
-pub fn write_reply(mut stream: impl Write, command: &str, data: &[u8]) -> std::io::Result<()> {
-    let command = command.to_ascii_uppercase();
-    let binary = command.contains("WF?")
-        || command.contains("WAV:DATA?")
-        || command.contains("WAVEFORM:DATA?");
-    if binary {
-        let length = data.len().to_string();
-        write!(stream, "#{}{length}", length.len())?;
-    }
+/// Writes an instrument reply exactly as received. Only a missing response terminator
+/// is added: never to a raw BMP, and to a block only when nothing follows its payload.
+pub fn write_reply(mut stream: impl Write, data: &[u8]) -> std::io::Result<()> {
     stream.write_all(data)?;
-    if binary || !data.ends_with(b"\n") {
+    let terminated = if data.starts_with(b"BM") {
+        true
+    } else if let Ok(Some((start, size))) = transport::block_header(data) {
+        data.len() > start + size
+    } else {
+        data.ends_with(b"\n")
+    };
+    if !terminated {
         stream.write_all(b"\n")?;
     }
     Ok(())
@@ -460,8 +463,43 @@ mod tests {
     #[test]
     fn bridge_preserves_binary_newlines_and_block_length() {
         let mut out = vec![];
-        write_reply(&mut out, "C1:WF? DAT2", &[0, 10, 13, 255, 10]).unwrap();
+        write_reply(&mut out, b"#15\0\n\r\xff\n").unwrap();
         assert_eq!(out, b"#15\0\n\r\xff\n\n");
+        let mut out = vec![];
+        write_reply(&mut out, b"C1:WF DAT2,#14\0\n\xff\0\n\n").unwrap();
+        assert_eq!(out, b"C1:WF DAT2,#14\0\n\xff\0\n\n");
+        let mut out = vec![];
+        write_reply(&mut out, b"BM\x06\0\0\0").unwrap();
+        assert_eq!(out, b"BM\x06\0\0\0");
+        let mut out = vec![];
+        write_reply(&mut out, b"SIGLENT,SN#1A").unwrap();
+        assert_eq!(out, b"SIGLENT,SN#1A\n");
+    }
+    #[test]
+    fn bridge_forwards_block_header_and_bmp_from_the_instrument() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for line in ["C1:WF? DAT2", "SCDP", ":quit"] {
+            tx.send(Some(line.into())).unwrap();
+        }
+        let mut session = Session {
+            client: Box::new(SimClient::new(Default::default(), cancel.clone())),
+            dialect: Dialect::Siglent,
+            cancel,
+            interval: 40,
+            count: 0,
+            csv: None,
+            dump: None,
+            raw: None,
+        };
+        let mut out = vec![];
+        session.shell(rx, &mut out).unwrap();
+        assert!(out.starts_with(b"#42048\0\n\r\xff"));
+        assert_eq!(out[6 + 2048], b'\n');
+        let bmp = &out[6 + 2048 + 1..];
+        assert!(bmp.starts_with(b"BM"));
+        let size = u32::from_le_bytes(bmp[2..6].try_into().unwrap()) as usize;
+        assert_eq!(bmp.len(), size);
     }
     #[test]
     fn multi_channel_aliases_and_waveform_dump() {

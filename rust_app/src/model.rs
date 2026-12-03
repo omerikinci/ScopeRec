@@ -488,6 +488,15 @@ impl Event {
             value: String::new(),
         }
     }
+    /// Time range an event covers. A recovery is logged when the reading returns
+    /// to normal, so its out-of-limit band ends at `t`; other events start at `t`.
+    pub fn span(&self) -> (f64, f64) {
+        if self.kind == "recovery" {
+            (self.t - self.duration, self.t)
+        } else {
+            (self.t, self.t + self.duration)
+        }
+    }
 }
 pub fn format_value(v: f64, unit: &str) -> String {
     if !v.is_finite() {

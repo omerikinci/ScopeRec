@@ -18,12 +18,21 @@ pub fn parse_values(text: &str) -> BTreeMap<String, f64> {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         regex::Regex::new(
-            r"([A-Za-z_][A-Za-z0-9_.-]*)\s*[:=]\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)",
+            r"([\p{L}_][\p{L}\p{N}_.-]*)\s*[:=]\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)",
         )
         .unwrap()
     });
     let mut values = BTreeMap::new();
     for c in re.captures_iter(text) {
+        // The number must end the value: "TIME:12:34:56", "0x1F" and "192.168.1.50" are not readings.
+        let end = c.get(0).map_or(text.len(), |m| m.end());
+        if text[end..]
+            .chars()
+            .next()
+            .is_some_and(|n| n.is_alphanumeric() || n == '_' || n == ':' || n == '.')
+        {
+            continue;
+        }
         if let Ok(v) = c[2].parse::<f64>()
             && v.is_finite()
         {
@@ -188,6 +197,19 @@ impl Link {
         Ok(())
     }
 }
+fn record_path(stem: &std::path::Path, index: usize) -> PathBuf {
+    suffix(
+        stem,
+        &format!(
+            "_seri{}.txt",
+            if index == 0 {
+                String::new()
+            } else {
+                (index + 1).to_string()
+            }
+        ),
+    )
+}
 fn run(
     index: usize,
     mut config: SerialConfig,
@@ -236,6 +258,21 @@ fn run(
         if stop.load(Ordering::Relaxed) {
             break;
         }
+        // Close the file as soon as recording is turned off or the test ends / changes,
+        // not only when the next line arrives (a quiet device would keep it open).
+        if let Some(open) = writer_path.as_ref() {
+            let stem = shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .stem
+                .clone();
+            if !config.record || *open != record_path(stem.as_ref().unwrap_or(&standalone), index) {
+                if let Some(mut w) = writer.take() {
+                    let _ = w.flush();
+                }
+                writer_path = None;
+            }
+        }
         if link.is_none() {
             if Instant::now() < next {
                 thread::sleep(Duration::from_millis(50));
@@ -258,6 +295,10 @@ fn run(
         match link.as_mut().unwrap().read(&mut data) {
             Ok(n) => {
                 buffer.extend_from_slice(&data[..n]);
+                // A device that never sends a line ending must not grow memory without bound.
+                if buffer.len() >= 8192 && !buffer.iter().any(|b| *b == b'\n' || *b == b'\r') {
+                    buffer.push(b'\n');
+                }
                 while let Some(end) = buffer.iter().position(|b| *b == b'\n' || *b == b'\r') {
                     let bytes: Vec<_> = buffer.drain(..=end).collect();
                     let line = String::from_utf8_lossy(&bytes)
@@ -287,18 +328,7 @@ fn run(
                         let _ = events.send(SerialEvent::Values(index, generation, t, values));
                     }
                     if config.record {
-                        let stem = stem.as_ref().unwrap_or(&standalone);
-                        let path = suffix(
-                            stem,
-                            &format!(
-                                "_seri{}.txt",
-                                if index == 0 {
-                                    String::new()
-                                } else {
-                                    (index + 1).to_string()
-                                }
-                            ),
-                        );
+                        let path = record_path(stem.as_ref().unwrap_or(&standalone), index);
                         if writer_path.as_ref() != Some(&path) {
                             if let Some(mut w) = writer.take() {
                                 let _ = w.flush();
@@ -377,5 +407,9 @@ mod tests {
         assert_eq!(p["V"], -0.0021);
         assert_eq!(parse_values("1.2, 2, -3")["S3"], -3.);
         assert!(parse_values("boot ready").is_empty());
+        assert_eq!(parse_values("sıcaklık=25.5")["sıcaklık"], 25.5);
+        let noisy = parse_values("TIME:12:34:56 REG=0x1F IP:192.168.1.50 V=3.3");
+        assert_eq!(noisy.len(), 1);
+        assert_eq!(noisy["V"], 3.3);
     }
 }

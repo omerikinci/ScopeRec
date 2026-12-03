@@ -154,6 +154,7 @@ partial class MainForm : Form
     bool endAfterStop;
     Config cfg;
     volatile bool running, wantRecord, connected, alarmOut;
+    double outSince; // limit disi basladigi an; duraklat/devam sonrasi da korunur
     volatile string shotRequest, recFile = "";
     // Cihaz durumu metin olarak degil durum koduyla tutulur; yazi gosterilirken secili dilde uretilir
     volatile int deviceState;         // 0 = bilinmiyor, 1 = bagli, 2 = bulunamadi-bekleniyor, 3 = koptu, 4 = bulunamadi
@@ -1063,7 +1064,7 @@ partial class MainForm : Form
         ClearSerialSeries();
         lock (lk) marks.Clear();
         cfg = c;
-        alarmOut = false;
+        alarmOut = false; outSince = 0;
         // grafikte secili parametre olculmuyorsa ilk olculene gec
         if (!c.Params.Contains((ParamInfo)cmbChart.SelectedItem)) cmbChart.SelectedItem = c.Params[0];
         BuildCards();
@@ -1126,6 +1127,7 @@ partial class MainForm : Form
         testActive = false;
         string stem = testStem;
         testStem = null; measStem = null;
+        CloseMeasurementSerialFiles();
         Log(Ui.S("Test bitti", "Test ended"));
         LogSummary();
         lastStem = stem ?? lastStem;
@@ -1216,7 +1218,6 @@ partial class MainForm : Form
         Stopwatch sw = plotClock;
         runClock = sw;
         int errs = 0;
-        double outSince = 0;
         double[] vals = new double[series.Count];
         Log(samples > 0 ? Ui.S("Ölçüme devam ediliyor", "Measurement resumed") : Ui.S("Ölçüm başladı", "Measurement started"));
         try
@@ -1295,16 +1296,27 @@ partial class MainForm : Form
                         Log(Ui.S("Kayıt durduruldu", "Recording stopped"));
                         LogSaved(recPath); recPath = null;
                         measStem = null; testStem = null; // kayit yeniden acilirsa yeni dosya baslar
+                        CloseMeasurementSerialFiles();
                         csv.Close(); csv = null;
                         SetLogFile(null);
                         if (evCsv != null) { evCsv.Close(); evCsv = null; }
+                        recFile = "";
+                    }
+                    else if (!wantRecord && csv == null && testStem != null)
+                    {
+                        // duraklatilmis kayitli test, kayit isareti kaldirilarak devam ettirildi: log ve seri dosyalari da kapanir
+                        Log(Ui.S("Kayıt durduruldu", "Recording stopped"));
+                        LogSaved(testStem);
+                        measStem = null; testStem = null;
+                        CloseMeasurementSerialFiles();
+                        SetLogFile(null);
                         recFile = "";
                     }
                     string stamp = DateTime.Now.ToString("G", Cur) + Sep + t.ToString("F2", Cur);
                     if (csv != null)
                     {
                         StringBuilder row = new StringBuilder(stamp);
-                        foreach (double v in vals) row.Append(Sep + Plain(v, 4));
+                        foreach (double v in vals) row.Append(Sep + Plain(v, 6));
                         csv.WriteLine(row);
                     }
 
@@ -1319,14 +1331,14 @@ partial class MainForm : Form
                             alarmOut = true; outSince = t;
                             lock (lk) violations++;
                             Log(Ui.S("LİMİT DIŞI  ", "OUT OF LIMIT  ") + s.Ch + " " + s.P.Code + " = " + Eng(v, s.P.Unit));
-                            if (evCsv != null) evCsv.WriteLine(stamp + Sep + Ui.S("limit disi", "out of limit") + Sep + Plain(v, 4) + Sep);
+                            if (evCsv != null) evCsv.WriteLine(stamp + Sep + Ui.S("limit disi", "out of limit") + Sep + Plain(v, 6) + Sep);
                             if (c.Beep) SystemSounds.Exclamation.Play();
                         }
                         else if (!bad && alarmOut)
                         {
                             alarmOut = false;
                             Log(Ui.S("Normale döndü  ", "Back to normal  ") + s.Ch + " " + s.P.Code + " = " + Eng(v, s.P.Unit) + Ui.S("  (limit dışı süre ", "  (out of limit for ") + (t - outSince).ToString("F1", Cur) + Ui.S(" sn)", " s)"));
-                            if (evCsv != null) evCsv.WriteLine(stamp + Sep + Ui.S("normale dondu", "back to normal") + Sep + Plain(v, 4) + Sep + (t - outSince).ToString("F2", Cur));
+                            if (evCsv != null) evCsv.WriteLine(stamp + Sep + Ui.S("normale dondu", "back to normal") + Sep + Plain(v, 6) + Sep + (t - outSince).ToString("F2", Cur));
                         }
                     }
                     stopSignal.WaitOne(Math.Max(c.Interval, MinInterval));

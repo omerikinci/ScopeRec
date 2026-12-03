@@ -116,8 +116,11 @@ class Usb : ILink
         return null;
     }
 
+    uint timeoutMs = 3000; // Clear() kisa sureli zaman asimi kullanir; sonunda bu degere geri doner
+
     public void SetTimeout(uint ms)
     {
+        timeoutMs = ms;
         WinUsb_SetPipePolicy(h, epIn, 3, 4, ref ms);  // PIPE_TRANSFER_TIMEOUT
         WinUsb_SetPipePolicy(h, epOut, 3, 4, ref ms);
     }
@@ -232,6 +235,8 @@ class Usb : ILink
         }
         WinUsb_ResetPipe(h, epOut);
         WinUsb_ResetPipe(h, epIn);
+        uint restore = timeoutMs;
+        WinUsb_SetPipePolicy(h, epIn, 3, 4, ref restore);
         pendingRead = false;
     }
 

@@ -371,7 +371,7 @@ partial class MainForm
             if (!s.Retry || s.Link != null) pend.Dispose(); // bu arada kullanici vazgecti ya da elle baglandi
             else
             {
-                s.Link = pend; s.Retry = false; s.Closed = null;
+                s.Link = pend; s.Retry = false; // Closed acmadan once temizlendi: yeni baglanti hemen koptuysa bu bilgi korunur
                 SerialNote(s, Ui.S("Yeniden bağlandı: ", "Reconnected: ") + pend.Name);
                 Log(Ui.S("Seri port " + (s.Index + 1) + " yeniden bağlandı: ", "Serial port " + (s.Index + 1) + " reconnected: ") + pend.Name);
                 SerialTabs();
@@ -380,6 +380,7 @@ partial class MainForm
         int baud;
         if (!s.Retry || s.Link != null || s.Connecting || Environment.TickCount - s.RetryAt < 0 || !int.TryParse(s.Baud, out baud)) return;
         s.Connecting = true;
+        s.Closed = null;
         string name = s.Port; bool dtr = s.Dtr, rts = s.Rts;
         ThreadPool.QueueUserWorkItem(delegate
         {
@@ -442,6 +443,18 @@ partial class MainForm
             while (s.Queue.Count > 5000) s.Queue.Dequeue(); // arayuz yetisemezse en eskiler ekrana yazilmaz (dosyaya yazilir)
             WriteSerialRecord(s, now, t, line);
         }
+    }
+
+    // Olcum kaydi kapaninca <olcum>_seri[N].txt dosyalari hemen birakilir; cihaz susmus olsa bile dosya acik kalmaz
+    void CloseMeasurementSerialFiles()
+    {
+        foreach (SerSession s in ses)
+            lock (s.Lock)
+                if (s.Writer != null && s.WriterPath != null && s.WriterPath != s.StandalonePath)
+                {
+                    try { s.Writer.Close(); } catch (Exception) { }
+                    s.Writer = null; s.WriterPath = null;
+                }
     }
 
     // s.Lock altinda cagrilir. Olcum kaydi acikken <olcum>_seri[N].txt, degilken baglantinin kendi dosyasi.

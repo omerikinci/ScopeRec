@@ -29,8 +29,10 @@ pub trait Instrument: Send {
         let data = self.read()?;
         decode_block(&data)
     }
+    /// Plain text reply; never block-decoded, so "SN#1A" style text stays intact.
     fn text(&mut self, command: &str) -> Result<String> {
-        Ok(String::from_utf8_lossy(&self.query(command)?)
+        self.write(command)?;
+        Ok(String::from_utf8_lossy(&self.read()?)
             .trim_matches(['\r', '\n', '\0', ' '])
             .to_owned())
     }
@@ -53,26 +55,43 @@ pub fn open(config: &Config, cancel: Cancel) -> Result<Box<dyn Instrument>> {
     }
 }
 const LIMIT: usize = 64 * 1024 * 1024;
+/// A '#' can open an IEEE 488.2 block only at the start of a reply or directly after
+/// a response header separator, as in "C1:WF DAT2,#9..." or ":CURVE #...".
+fn block_marker(out: &[u8], i: usize) -> bool {
+    out[i] == b'#' && i < 128 && (i == 0 || matches!(out[i - 1], b',' | b' '))
+}
+/// Locates a definite-length block: Ok(Some((payload start, payload size))).
+/// Text such as "SIGLENT,SDS1104X-E,SN#1A,1.0" is not a block.
+pub fn block_header(data: &[u8]) -> Result<Option<(usize, usize)>> {
+    let Some(i) = (0..data.len().min(128)).find(|&i| block_marker(data, i)) else {
+        return Ok(None);
+    };
+    let Some(n) = data
+        .get(i + 1)
+        .filter(|b| (b'1'..=b'9').contains(b))
+        .map(|b| (b - b'0') as usize)
+    else {
+        return Ok(None);
+    };
+    let digits = data
+        .get(i + 2..i + 2 + n)
+        .context("short SCPI block header")?;
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return Ok(None);
+    }
+    let size = std::str::from_utf8(digits)?.parse::<usize>()?;
+    if size > LIMIT {
+        bail!("SCPI block exceeds 64 MiB");
+    }
+    Ok(Some((i + 2 + n, size)))
+}
 pub fn decode_block(data: &[u8]) -> Result<Vec<u8>> {
     if data.starts_with(b"BM") {
         return Ok(data.to_vec());
     }
-    if let Some(i) = data.iter().take(128).position(|&b| b == b'#')
-        && let Some(n) = data
-            .get(i + 1)
-            .filter(|b| b.is_ascii_digit())
-            .map(|b| (b - b'0') as usize)
-        && n > 0
-    {
-        let digits = data
-            .get(i + 2..i + 2 + n)
-            .context("short SCPI block header")?;
-        let size = std::str::from_utf8(digits)?.parse::<usize>()?;
-        if size > LIMIT {
-            bail!("SCPI block exceeds 64 MiB");
-        }
+    if let Some((start, size)) = block_header(data)? {
         return Ok(data
-            .get(i + 2 + n..i + 2 + n + size)
+            .get(start..start + size)
             .context("short SCPI block payload")?
             .to_vec());
     }
@@ -183,18 +202,29 @@ impl Instrument for TcpInstrument {
                 out.extend(self.exact(size - 6, deadline)?);
                 return Ok(out);
             }
-            if b == b'#' && out.len() < 128 {
+            if block_marker(&out, out.len() - 1) {
+                // Read "<n><n digits>" byte by byte; anything else means plain text,
+                // whose bytes (and terminating newline) stay part of the reply.
                 let n = self.byte(deadline)?;
                 out.push(n);
                 if (b'1'..=b'9').contains(&n) {
-                    let digits = self.exact((n - b'0') as usize, deadline)?;
-                    let size = std::str::from_utf8(&digits)?.parse::<usize>()?;
-                    out.extend(digits);
-                    out.extend(self.exact(size, deadline)?);
-                    return Ok(out);
+                    let mut digits = Vec::new();
+                    while digits.len() < (n - b'0') as usize {
+                        let d = self.byte(deadline)?;
+                        out.push(d);
+                        if !d.is_ascii_digit() {
+                            break;
+                        }
+                        digits.push(d);
+                    }
+                    if digits.len() == (n - b'0') as usize {
+                        let size = std::str::from_utf8(&digits)?.parse::<usize>()?;
+                        out.extend(self.exact(size, deadline)?);
+                        return Ok(out);
+                    }
                 }
             }
-            if b == b'\n' {
+            if out.last() == Some(&b'\n') {
                 return Ok(out);
             }
             if out.len() > LIMIT {
@@ -281,6 +311,25 @@ pub fn read_request(tag: u8) -> [u8; 12] {
     p[2] = !tag;
     p[4..8].copy_from_slice(&65524u32.to_le_bytes());
     p
+}
+/// Parses a Bulk-IN DEV_DEP_MSG_IN header: (bTag, transfer size, EOM).
+pub fn bulk_in_header(buffer: &[u8]) -> Result<(u8, usize, bool)> {
+    if buffer.len() < 12 || buffer[0] != 2 || buffer[2] != !buffer[1] {
+        bail!("USBTMC response header mismatch");
+    }
+    let size = u32::from_le_bytes(buffer[4..8].try_into()?) as usize;
+    if size > 65524 {
+        bail!("invalid USBTMC payload size");
+    }
+    Ok((buffer[1], size, buffer[8] & 1 != 0))
+}
+/// First bTag of a session, in 1..=255 and not fixed, so replies left over from a
+/// previous session are unlikely to match.
+fn initial_tag() -> u8 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    (nanos % 255) as u8 + 1
 }
 pub struct UsbInstrument {
     handle: rusb::DeviceHandle<rusb::GlobalContext>,
@@ -374,7 +423,7 @@ impl UsbInstrument {
                         interface: alt.interface_number(),
                         input,
                         output,
-                        tag: 1,
+                        tag: initial_tag(),
                         pending: false,
                         local,
                         cancel,
@@ -432,15 +481,30 @@ impl Instrument for UsbInstrument {
             self.pending = true;
             self.handle
                 .write_bulk(self.output, &read_request(tag), Duration::from_millis(500))?;
-            let n = self.bulk(&mut buffer, deadline)?;
-            if n < 12 || buffer[0] != 2 || buffer[1] != tag || buffer[2] != !tag {
-                bail!("USBTMC response tag/header mismatch");
-            }
-            let size = u32::from_le_bytes(buffer[4..8].try_into()?) as usize;
-            if size > 65524 || out.len() + size > LIMIT {
+            // Skip and drain replies with an old bTag (left from an interrupted query).
+            let mut stale = 0;
+            let (n, size, eom) = loop {
+                let n = self.bulk(&mut buffer, deadline)?;
+                let (got_tag, size, eom) = bulk_in_header(&buffer[..n])?;
+                if got_tag == tag {
+                    break (n, size, eom);
+                }
+                let mut got = (n - 12).min(size);
+                while got < size {
+                    let n = self.bulk(&mut buffer, deadline)?;
+                    if n == 0 {
+                        break;
+                    }
+                    got += n;
+                }
+                stale += 1;
+                if stale > 8 {
+                    bail!("USBTMC stale responses could not be drained");
+                }
+            };
+            if out.len() + size > LIMIT {
                 bail!("invalid USBTMC payload size");
             }
-            let eom = buffer[8] & 1 != 0;
             let mut got = (n - 12).min(size);
             out.extend_from_slice(&buffer[12..12 + got]);
             while got < size {
@@ -471,6 +535,8 @@ impl Instrument for UsbInstrument {
             }
         }
         let mut status = [0u8; 2];
+        // INITIATE_CLEAR, then poll CHECK_CLEAR_STATUS while it is pending (2). When
+        // bmClear.D0 is set the device waits for the host to read Bulk-IN.
         if self
             .handle
             .read_control(
@@ -481,9 +547,13 @@ impl Instrument for UsbInstrument {
                 &mut status[..1],
                 Duration::from_millis(100),
             )
-            .is_ok()
+            .is_ok_and(|n| n >= 1 && status[0] == 1)
         {
-            for _ in 0..8 {
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            for _ in 0..50 {
+                if Instant::now() >= deadline {
+                    break;
+                }
                 match self.handle.read_control(
                     0xa1,
                     6,
@@ -492,7 +562,17 @@ impl Instrument for UsbInstrument {
                     &mut status,
                     Duration::from_millis(100),
                 ) {
-                    Ok(_) if status[0] == 2 => std::thread::sleep(Duration::from_millis(10)),
+                    Ok(n) if status[0] == 2 => {
+                        if n >= 2 && status[1] & 1 != 0 {
+                            let _ = self.handle.read_bulk(
+                                self.input,
+                                &mut b,
+                                Duration::from_millis(50),
+                            );
+                        } else {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
                     _ => break,
                 }
             }
@@ -545,5 +625,44 @@ mod tests {
             [0, 10, 255, 0]
         );
         assert!(decode_block(b"#210ab").is_err());
+        assert_eq!(decode_block(b"#3005abcde\n").unwrap(), b"abcde");
+        // '#' inside text is not a block marker.
+        let idn = b"SIGLENT,SDS1104X-E,SN#1A,1.0\n";
+        assert_eq!(decode_block(idn).unwrap(), idn);
+        assert_eq!(decode_block(b"UNIT#12,1.0\n").unwrap(), b"UNIT#12,1.0\n");
+        assert_eq!(block_header(b"A,#2x1\n").unwrap(), None);
+    }
+    #[test]
+    fn tcp_reads_text_with_hash_and_siglent_waveforms() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.write_all(
+                b"UNIT#12,1.0\nSIGLENT,SDS1104X-E,SN#1A,1.0\nC1:WF DAT2,#14\x00\n\xff\x00\n\nOK\n",
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let mut c = TcpInstrument::connect(&address, Arc::new(AtomicBool::new(false))).unwrap();
+        c.set_timeout(Duration::from_secs(2));
+        assert_eq!(c.read().unwrap(), b"UNIT#12,1.0\n");
+        assert_eq!(c.text("*IDN?").unwrap(), "SIGLENT,SDS1104X-E,SN#1A,1.0");
+        assert_eq!(c.query("C1:WF? DAT2").unwrap(), [0, 10, 255, 0]);
+        assert_eq!(c.text("X?").unwrap(), "OK");
+        server.join().unwrap();
+    }
+    #[test]
+    fn usb_bulk_in_headers_and_tags() {
+        let mut h = [0u8; 16];
+        h[..3].copy_from_slice(&[2, 7, !7]);
+        h[4..8].copy_from_slice(&4u32.to_le_bytes());
+        h[8] = 1;
+        assert_eq!(bulk_in_header(&h).unwrap(), (7, 4, true));
+        h[2] = 0;
+        assert!(bulk_in_header(&h).is_err());
+        assert!(bulk_in_header(&h[..8]).is_err());
+        assert!((1..=255).contains(&initial_tag()));
     }
 }

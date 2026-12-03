@@ -100,7 +100,7 @@ class TcpLink : ILink
             {
                 ReadExact(ms, 4);
                 int size = BitConverter.ToInt32(ms.GetBuffer(), 2);
-                if (size > 100000 && size < 64000000) { ReadExact(ms, size - 6); return ms.ToArray(); }
+                if (size >= 54 && size < 64000000) { ReadExact(ms, size - 6); return ms.ToArray(); } // kucuk / sikistirilmis BMP de satir sonunda kesilmesin
             }
             if (b2 == '\n') return ms.ToArray();
         }
@@ -214,7 +214,9 @@ class SiglentDialect : Dialect
     {
         // Tek parametrede dogrudan sor; birden fazlaysa ALL ile hepsi ayni yakalamadan gelir
         string r = u.QueryText("C" + channel + ":PAVA? " + (codes.Count == 1 ? codes[0] : "ALL"));
-        string[] tok = r.Substring(r.LastIndexOf(' ') + 1).Split(',');
+        // "C1:PAVA RMS,1.20E+00V,..." : basligi at, deger listesinde bosluk olsa da hepsini al
+        int head = r.IndexOf("PAVA", StringComparison.OrdinalIgnoreCase);
+        string[] tok = (head >= 0 ? r.Substring(head + 4) : r).Replace(" ", "").Split(',');
         Dictionary<string, string> d = new Dictionary<string, string>();
         for (int i = 0; i + 1 < tok.Length; i += 2) d[tok[i]] = tok[i + 1];
         double[] v = new double[codes.Count];

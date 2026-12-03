@@ -35,7 +35,8 @@ static class Program
         if (double.IsNaN(x) || double.IsInfinity(x)) return "";
         if (x == 0) return "0";
         int dec = digits - 1 - (int)Math.Floor(Math.Log10(Math.Abs(x)));
-        decimal d = dec > 28 ? 0m : Math.Round((decimal)x, Math.Max(dec, 0));
+        if (Math.Abs(x) >= 1e15 || dec > 28) return x.ToString("G" + digits, Cur); // decimal en fazla ~7.9e28 tasir
+        decimal d = Math.Round((decimal)x, Math.Max(dec, 0));
         return d.ToString("0.############################", Cur);
     }
 
@@ -195,9 +196,12 @@ static class Program
             int hash = Array.IndexOf(r, (byte)'#');
             if (hash < 0 || hash + 2 > r.Length) throw new IOException("beklenmeyen cevap: " + Text(r));
             int nd = r[hash + 1] - '0';
-            int len = int.Parse(Encoding.ASCII.GetString(r, hash + 2, nd), Inv);
+            int len;
+            if (nd < 1 || nd > 9 || hash + 2 + nd > r.Length || !int.TryParse(Encoding.ASCII.GetString(r, hash + 2, nd), NumberStyles.None, Inv, out len))
+                throw new IOException("beklenmeyen cevap: " + Text(r));
             int start = hash + 2 + nd;
             len = Math.Min(len, r.Length - start);
+            if (len <= 0) throw new IOException("bos dalga cevabi"); // bos karede min > maks yazilmasin
             int lo = 127, hi = -128; long sum = 0;
             for (int i = 0; i < len; i++)
             {

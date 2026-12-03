@@ -176,8 +176,16 @@ fn parse(v: &str, sep: u8) -> f64 {
 }
 fn event_kind(text: &str) -> &'static str {
     let s = text.to_lowercase();
-    if s.contains("normale") || s.contains("recover") {
+    // Recovery and summary lines also mention "limit" (e.g. "Back to normal ... (out of
+    // limit for 5.0 s)", "out of limit 0 times"), so they are checked first.
+    if s.contains("normale") || s.contains("recover") || s.contains("back to normal") {
         "recovery"
+    } else if s.contains("özet")
+        || s.contains("summary")
+        || s.contains("test bitti")
+        || s.contains("complete")
+    {
+        "summary"
     } else if s.contains("limit") {
         "limit"
     } else if s.contains("isaret")
@@ -198,6 +206,7 @@ fn timestamp(s: &str) -> Option<f64> {
     for fmt in [
         "%Y-%m-%d %H:%M:%S%.f",
         "%Y-%m-%d %H:%M:%S",
+        "%d.%m.%Y %H:%M:%S%.f",
         "%d.%m.%Y %H:%M:%S",
         "%m/%d/%Y %I:%M:%S %p",
         "%m/%d/%Y %H:%M:%S",
@@ -227,11 +236,7 @@ impl Recording {
                 ..Default::default()
             };
             out.add_events(path)?;
-            out.duration = out
-                .events
-                .iter()
-                .map(|e| e.t + e.duration)
-                .fold(0., f64::max);
+            out.duration = out.events.iter().map(|e| e.span().1).fold(0., f64::max);
             return Ok(out);
         }
         if path.extension().is_some_and(|x| x == "txt") {
@@ -460,25 +465,45 @@ impl Recording {
     }
     pub fn analyze(&mut self, key: &str, low: Option<f64>, high: Option<f64>) {
         self.events.retain(|e| e.kind != "analysis");
+        // Without limits there is nothing to check against; gaps of invalid readings
+        // are not limit violations.
+        if low.is_none() && high.is_none() {
+            return;
+        }
         let Some(s) = self.series.get(key) else {
             return;
         };
-        let mut open = None;
+        // How far a reading lies outside the limits; invalid readings rank lowest so a
+        // finite worst value is reported when one exists.
+        let excess = |v: f64| {
+            if !v.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            let below = low.map_or(f64::NEG_INFINITY, |l| l - v);
+            let above = high.map_or(f64::NEG_INFINITY, |h| v - h);
+            below.max(above)
+        };
+        let mut open: Option<(f64, f64)> = None;
         for (i, p) in s.points.iter().enumerate() {
             let bad = !p[1].is_finite()
                 || low.is_some_and(|v| p[1] < v)
                 || high.is_some_and(|v| p[1] > v);
-            if bad && open.is_none() {
-                open = Some(p[0]);
+            if bad {
+                match open.as_mut() {
+                    None => open = Some((p[0], p[1])),
+                    Some((_, worst)) if excess(p[1]) > excess(*worst) => *worst = p[1],
+                    _ => {}
+                }
             }
-            if (!bad || i + 1 == s.points.len()) && open.is_some() {
-                let t = open.take().unwrap();
+            if (!bad || i + 1 == s.points.len())
+                && let Some((t, worst)) = open.take()
+            {
                 self.events.push(Event {
                     t,
                     duration: p[0] - t,
                     kind: "analysis".into(),
                     text: format!("Limit dışı / Out of limit: {key}"),
-                    value: format_value(p[1], &s.unit),
+                    value: format_value(worst, &s.unit),
                 });
             }
         }
@@ -636,6 +661,69 @@ mod tests {
         r.analyze("C1_RMS", Some(10.), Some(90.));
         assert_eq!(r.events.iter().filter(|e| e.kind == "analysis").count(), 2);
         assert_eq!(r.duration, 9.9);
+    }
+    #[test]
+    fn analysis_reports_worst_violation_and_needs_a_limit() {
+        let mut s = Series::new("C1_RMS", false);
+        for (t, v) in [
+            (0., 1.),
+            (1., 3.),
+            (2., 7.),
+            (3., 4.),
+            (4., 1.),
+            (5., -2.),
+            (6., 0.5),
+        ] {
+            s.add(t, v, usize::MAX);
+        }
+        let mut r = Recording::default();
+        r.series.insert("C1_RMS".into(), s);
+        r.analyze("C1_RMS", Some(0.), Some(2.));
+        let found: Vec<_> = r
+            .events
+            .iter()
+            .map(|e| (e.t, e.duration, e.value.clone()))
+            .collect();
+        let unit = &r.series["C1_RMS"].unit;
+        assert_eq!(
+            found,
+            [
+                (1., 3., format_value(7., unit)),
+                (5., 1., format_value(-2., unit))
+            ]
+        );
+        r.analyze("C1_RMS", None, None);
+        assert!(r.events.is_empty());
+    }
+    #[test]
+    fn windows_event_texts_and_serial_timestamps() {
+        assert_eq!(
+            event_kind("Back to normal: C1_RMS (out of limit for 5.0 s)"),
+            "recovery"
+        );
+        assert_eq!(event_kind("Normale döndü / Recovered: C1_RMS"), "recovery");
+        assert_eq!(
+            event_kind("Summary: C1_RMS out of limit 0 times"),
+            "summary"
+        );
+        assert_eq!(event_kind("Özet: C1_RMS limit dışı 0 kez"), "summary");
+        assert_eq!(event_kind("Limit dışı / Out of limit: C1_RMS"), "limit");
+        assert!(timestamp("28.11.2026 12:00:00.250").is_some());
+        assert!(timestamp("28.11.2026 12:00:00").is_some());
+        assert_eq!(
+            timestamp("28.11.2026 12:00:01.250").unwrap()
+                - timestamp("28.11.2026 12:00:00").unwrap(),
+            1.25
+        );
+    }
+    #[test]
+    fn recovery_band_ends_at_its_timestamp() {
+        let mut e = Event::new(12., "recovery", "Normale döndü / Recovered: C1_RMS");
+        e.duration = 5.;
+        assert_eq!(e.span(), (7., 12.));
+        let mut gap = Event::new(12., "gap", "Veri kesintisi / Data gap");
+        gap.duration = 5.;
+        assert_eq!(gap.span(), (12., 17.));
     }
     #[test]
     fn legacy_csv_and_three_companion_serial_files_and_png() {
