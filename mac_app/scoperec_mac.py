@@ -88,7 +88,9 @@ PARAMS = [
 ]
 PARAM_UNITS = {p[0]: p[2] for p in PARAMS}
 CHANNELS = ["C1", "C2", "C3", "C4"]
-COLORS = ["#2d7ff9", "#f59e0b", "#16a34a", "#dc2626", "#7c3aed", "#0891b2", "#be123c", "#4b5563"]
+# 16 distinct colours: 4 channels x 3 measurements plus serial values must not repeat a colour.
+COLORS = ["#2d7ff9", "#f59e0b", "#16a34a", "#dc2626", "#7c3aed", "#0891b2", "#be123c", "#4b5563",
+          "#db2777", "#65a30d", "#ea580c", "#0d9488", "#a16207", "#6366f1", "#84cc16", "#e879f9"]
 
 _runtime_log = None
 _runtime_errors = []

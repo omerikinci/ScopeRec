@@ -39,8 +39,16 @@ def install_endurance_test(scope, app, window, duration, output):
             self.timer.setInterval(20)
             self.timer.timeout.connect(self.tick)
             window._save_settings = lambda: None
-            window.conn_usb.setChecked(True)
-            window.usb_selector.setCurrentText("f4ec:ee38")
+            # Default: the real USB scope. SCOPEREC_TEST_LAN=host:port runs the same test against a
+            # LAN/SCPI device (e.g. a virtual one); SCOPEREC_TEST_SERIAL=port1,port2 also records serial ports.
+            lan = os.environ.get("SCOPEREC_TEST_LAN", "").strip()
+            self.serial_ports = [p.strip() for p in os.environ.get("SCOPEREC_TEST_SERIAL", "").split(",") if p.strip()][:3]
+            if lan:
+                window.conn_lan.setChecked(True)
+                window.address.setText(lan)
+            else:
+                window.conn_usb.setChecked(True)
+                window.usb_selector.setCurrentText("f4ec:ee38")
             window.record_check.setChecked(True)
             window.dir_label.setText(str(self.output))
             window.test_name.setText("endurance")
@@ -102,6 +110,11 @@ def install_endurance_test(scope, app, window, duration, output):
                 window.start_btn.click()
                 assert window.running and window.recorder
                 self.stem = window.recorder.stem
+                for i, port in enumerate(self.serial_ports):
+                    name = f"Seri {i + 1}"
+                    state = window.serial_logs[name]
+                    state["port"].setCurrentText(port)
+                    window.toggle_serial(name, state)
                 self.start = now
                 self.stage = "measure"
                 self.say("CONNECTED " + self.idn)
@@ -156,6 +169,8 @@ def install_endurance_test(scope, app, window, duration, output):
                 assert now < self.deadline, "Shutdown timed out"
                 if window.worker or window.connection_worker:
                     return
+                for name in list(window.serial_workers):
+                    window.toggle_serial(name, window.serial_logs[name])
                 window.end_test()
                 self.stop_pressure.set()
                 self.pressure_thread.join(2)
@@ -167,6 +182,17 @@ def install_endurance_test(scope, app, window, duration, output):
                     assert window.sample_count >= duration, window.log.toPlainText()
                     assert any(math.isfinite(s.last) for s in window.series.values())
                     assert "İletişim hatası" not in window.log.toPlainText(), window.log.toPlainText()
+                    for i in range(len(self.serial_ports)):
+                        path = self.stem + ("_seri.txt" if i == 0 else f"_seri{i + 1}.txt")
+                        with open(path, encoding="utf-8") as file:
+                            lines = [line.rstrip("\n").split("\t") for line in file]
+                        assert len(lines) > duration, (path, len(lines))
+                        assert all(len(f) == 3 and math.isfinite(float(f[1])) for f in lines), path
+                        times = [float(f[1]) for f in lines]
+                        assert times == sorted(times), path + " is not in time order"
+                    with open(self.stem + "_log.txt", encoding="utf-8") as file:
+                        log_times = [float(line.split("\t")[1]) for line in file]
+                    assert log_times == sorted(log_times), "log is not in time order"
                     assert self.gc_threads == {self.gui_thread}, self.gc_threads
                     assert self.disposed_threads and set(self.disposed_threads) == {self.gui_thread}, self.disposed_threads
                     assert not scope._runtime_errors, scope._runtime_errors
