@@ -1642,10 +1642,15 @@ impl ScopeApp {
     }
     fn live(&mut self, ui: &mut egui::Ui) {
         let en = self.config.english;
+        // The chart and its controls need about this much height; the resizable panels
+        // may not take it, or the chart slides under a panel and its edge can't be grabbed.
+        const CHART_ROOM: f32 = 340.;
+        let total = ui.available_height();
         egui::TopBottomPanel::top("live_stats")
             .resizable(true)
             .default_height(145.)
             .min_height(80.)
+            .max_height(((total - CHART_ROOM - 65.) * 0.6).max(80.))
             .show_inside(ui, |ui| {
                 stats_table(ui, &self.series, en, true);
             });
@@ -1653,6 +1658,7 @@ impl ScopeApp {
             .resizable(true)
             .default_height(130.)
             .min_height(65.)
+            .max_height((ui.available_height() - CHART_ROOM).max(65.))
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.strong(tr(en, "Olaylar", "Events"));
@@ -1797,6 +1803,7 @@ impl ScopeApp {
             .resizable(true)
             .default_height(160.)
             .min_height(70.)
+            .max_height((ui.available_height() - 300.).max(70.))
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(tr(en, "Olay filtresi", "Event filter"));
