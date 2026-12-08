@@ -1516,25 +1516,33 @@ impl ScopeApp {
                     ui.separator();
                     // As wide as the Pause + End test row below, so the buttons line up.
                     let wide = 180. + ui.spacing().item_spacing.x;
-                    if action_width(
-                        ui,
-                        tr(
-                            en,
-                            if self.test_active {
-                                "Devam et"
-                            } else {
-                                "Başlat"
-                            },
-                            if self.test_active { "Resume" } else { "Start" },
-                        ),
-                        [40, 77, 62],
-                        !self.running && !self.busy,
-                        wide,
-                    ) {
+                    // The three test buttons form one block centred in the panel.
+                    let pad = ((ui.available_width() - wide) / 2.).max(0.);
+                    let mut start = false;
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad);
+                        start = action_width(
+                            ui,
+                            tr(
+                                en,
+                                if self.test_active {
+                                    "Devam et"
+                                } else {
+                                    "Başlat"
+                                },
+                                if self.test_active { "Resume" } else { "Start" },
+                            ),
+                            [40, 77, 62],
+                            !self.running && !self.busy,
+                            wide,
+                        );
+                    });
+                    if start {
                         self.busy = true;
                         self.engine.send(Command::Start(self.config.clone()));
                     }
                     ui.horizontal(|ui| {
+                        ui.add_space(pad);
                         if action(
                             ui,
                             tr(en, "Duraklat", "Pause"),
@@ -1554,13 +1562,21 @@ impl ScopeApp {
                             self.engine.send(Command::End);
                         }
                     });
-                    if ui
-                        .add(
-                            egui::Button::new(tr(en, "İstatistiği sıfırla", "Reset statistics"))
+                    let mut reset = false;
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad);
+                        reset = ui
+                            .add(
+                                egui::Button::new(tr(
+                                    en,
+                                    "İstatistiği sıfırla",
+                                    "Reset statistics",
+                                ))
                                 .min_size(Vec2::new(wide, 24.)),
-                        )
-                        .clicked()
-                    {
+                            )
+                            .clicked();
+                    });
+                    if reset {
                         for s in self.series.values_mut() {
                             s.stats = Default::default();
                         }
