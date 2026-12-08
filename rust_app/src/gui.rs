@@ -281,16 +281,6 @@ fn plot_view(
             state.grab = None;
         }
     });
-    if let Some(cur) = state.cursors {
-        cursor_readout(
-            ui,
-            series,
-            state,
-            cur,
-            en,
-            if state.clock { clock } else { None },
-        );
-    }
     egui::ScrollArea::horizontal()
         .id_salt((id, "legend"))
         .max_height(50.)
@@ -429,6 +419,30 @@ fn plot_view(
                 cur[i] = b2 + ((f.bottom() - p.y) / f.height()) as f64 * (b3 - b2);
             }
         }
+    }
+    // Cursor readout sits in a narrow column beside the chart, so the chart keeps its height.
+    if let Some(cur) = state.cursors {
+        let panel = egui::SidePanel::right(egui::Id::new((id, "cursor_panel")))
+            .resizable(true)
+            .default_width(300.)
+            .min_width(220.)
+            .max_width((ui.available_width() * 0.45).max(220.))
+            .show_separator_line(false)
+            .show_inside(ui, |ui| {
+                cursor_readout(
+                    ui,
+                    series,
+                    state,
+                    cur,
+                    en,
+                    if state.clock { clock } else { None },
+                );
+            });
+        let r = panel.response.rect;
+        grip(
+            ui,
+            egui::Rect::from_x_y_ranges(r.left() - 4.0..=r.left() + 4.0, r.y_range()),
+        );
     }
     let mut plot = Plot::new(id)
         .height(ui.available_height().max(180.))
@@ -1783,7 +1797,7 @@ impl ScopeApp {
             .show_inside(ui, |ui| {
                 stats_table(ui, &self.series, en, true);
             });
-        egui::TopBottomPanel::bottom("live_log")
+        let log_panel = egui::TopBottomPanel::bottom("live_log")
             .resizable(true)
             .default_height(130.)
             .min_height(65.)
@@ -1814,6 +1828,11 @@ impl ScopeApp {
                         }
                     });
             });
+        let r = log_panel.response.rect;
+        grip(
+            ui,
+            egui::Rect::from_x_y_ranges(r.x_range(), r.top() - 4.0..=r.top() + 4.0),
+        );
         ui.horizontal(|ui| {
             if action(
                 ui,
@@ -2241,68 +2260,103 @@ fn cursor_readout(
     let dt = x2 - x1;
     let xc = Color32::from_rgb(255, 176, 32);
     let yc = Color32::from_rgb(80, 200, 230);
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "X1 {}   X2 {}   Δt {}   1/Δt {}",
-                    time(x1),
-                    time(x2),
-                    format_value(sig(dt), "s"),
-                    if dt.abs() > 0. {
-                        format_value(sig(1. / dt.abs()), "Hz")
-                    } else {
-                        "—".into()
-                    }
-                ))
-                .monospace()
-                .color(xc),
-            );
-            ui.separator();
-            ui.label(
-                RichText::new(format!(
-                    "Y1 {}   Y2 {}   ΔY {}",
-                    format_value(sig(cur[2]), &state.unit),
-                    format_value(sig(cur[3]), &state.unit),
-                    format_value(sig(cur[3] - cur[2]), &state.unit)
-                ))
-                .monospace()
-                .color(yc),
-            );
-        });
-        egui::ScrollArea::vertical()
-            .id_salt("cursor_values")
-            .max_height(84.)
-            .show(ui, |ui| {
-                egui::Grid::new("cursor_grid").striped(true).show(ui, |ui| {
-                    for h in [
-                        tr(en, "Seri", "Series"),
-                        "X1",
-                        "X2",
-                        "Δ (X2 − X1)",
-                        tr(en, "Eğim Δ/Δt", "Slope Δ/Δt"),
-                    ] {
-                        ui.small(h);
-                    }
-                    ui.end_row();
-                    for s in series.values().filter(|s| s.visible) {
-                        let at = |x: f64| s.nearest(x).map_or(f64::NAN, |p| p[1]);
-                        let (a, b) = (at(x1), at(x2));
-                        let unit = s.unit.as_str();
-                        ui.label(RichText::new(&s.key).color(c(s.color)));
-                        ui.monospace(format_value(a, unit));
-                        ui.monospace(format_value(b, unit));
-                        ui.monospace(format_value(sig(b - a), unit));
-                        ui.monospace(if dt.abs() > 0. {
-                            format!("{}/s", format_value(sig((b - a) / dt), unit))
-                        } else {
-                            "—".into()
-                        });
+    let unit = state.unit.as_str();
+    let rows: [(&str, String, Color32); 7] = [
+        ("X1", time(x1), xc),
+        ("X2", time(x2), xc),
+        ("Δt", format_value(sig(dt), "s"), xc),
+        (
+            "1/Δt",
+            if dt.abs() > 0. {
+                format_value(sig(1. / dt.abs()), "Hz")
+            } else {
+                "—".into()
+            },
+            xc,
+        ),
+        ("Y1", format_value(sig(cur[2]), unit), yc),
+        ("Y2", format_value(sig(cur[3]), unit), yc),
+        ("ΔY", format_value(sig(cur[3] - cur[2]), unit), yc),
+    ];
+    egui::ScrollArea::vertical()
+        .id_salt("cursor_values")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // Compact rows: this column lists many values in little space.
+            ui.spacing_mut().interact_size.y = 14.;
+            ui.spacing_mut().item_spacing.y = 2.;
+            ui.strong(tr(en, "İmleçler", "Cursors"));
+            egui::Grid::new("cursor_axes")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    for (name, value, color) in rows {
+                        ui.label(RichText::new(name).color(color));
+                        ui.monospace(RichText::new(value).color(color));
                         ui.end_row();
                     }
                 });
-            });
-    });
+            ui.separator();
+            for s in series.values().filter(|s| s.visible) {
+                let at = |x: f64| s.nearest(x).map_or(f64::NAN, |p| p[1]);
+                let (a, b) = (at(x1), at(x2));
+                let unit = s.unit.as_str();
+                ui.label(RichText::new(&s.key).color(c(s.color)).strong());
+                egui::Grid::new(("cursor_series", &s.key))
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        for (name, value) in [
+                            ("X1", format_value(a, unit)),
+                            ("X2", format_value(b, unit)),
+                            ("Δ", format_value(sig(b - a), unit)),
+                            (
+                                tr(en, "Eğim", "Slope"),
+                                if dt.abs() > 0. && (b - a).is_finite() {
+                                    format!("{}/s", format_value(sig((b - a) / dt), unit))
+                                } else {
+                                    "—".into()
+                                },
+                            ),
+                        ] {
+                            ui.small(name);
+                            ui.monospace(value);
+                            ui.end_row();
+                        }
+                    });
+            }
+        });
+}
+/// Visible handle on a panel edge that can be dragged: a thicker bar with grip dots.
+fn grip(ui: &egui::Ui, rect: egui::Rect) {
+    let vertical = rect.height() > rect.width();
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new(("grip", rect.min.x as i32, rect.min.y as i32)),
+    ));
+    let hovered = ui
+        .ctx()
+        .pointer_hover_pos()
+        .is_some_and(|p| rect.expand(6.).contains(p));
+    let bar = if vertical {
+        egui::Rect::from_center_size(rect.center(), Vec2::new(5., rect.height()))
+    } else {
+        egui::Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 5.))
+    };
+    let fill = if hovered {
+        Color32::from_rgb(98, 140, 190)
+    } else {
+        ui.visuals().widgets.inactive.bg_fill
+    };
+    painter.rect_filled(bar, 2., fill);
+    for i in -2..=2 {
+        let o = i as f32 * 7.;
+        let c = rect.center()
+            + if vertical {
+                Vec2::new(0., o)
+            } else {
+                Vec2::new(o, 0.)
+            };
+        painter.circle_filled(c, 1.6, ui.visuals().text_color());
+    }
 }
 /// Cursor values are read off by eye; five significant digits are plenty.
 fn sig(v: f64) -> f64 {
