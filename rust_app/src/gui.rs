@@ -21,11 +21,14 @@ fn c(rgb: [u8; 3]) -> Color32 {
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
 }
 fn action(ui: &mut egui::Ui, label: &str, color: [u8; 3], enabled: bool) -> bool {
+    action_width(ui, label, color, enabled, 90.)
+}
+fn action_width(ui: &mut egui::Ui, label: &str, color: [u8; 3], enabled: bool, width: f32) -> bool {
     ui.add_enabled(
         enabled,
         egui::Button::new(RichText::new(label).color(Color32::from_rgb(234, 239, 245)))
             .fill(c(color))
-            .min_size(Vec2::new(90., 30.)),
+            .min_size(Vec2::new(width, 30.)),
     )
     .clicked()
 }
@@ -56,6 +59,12 @@ pub struct PlotState {
     pub all_time: bool,
     wheel: f32,
     wheel_quiet: f64,
+    /// Measurement cursors like on a scope: [X1, X2] in seconds, [Y1, Y2] in the
+    /// chart unit. `None` while the cursors are off.
+    pub cursors: Option<[f64; 4]>,
+    grab: Option<usize>,
+    /// Data area of the last drawn chart, to map the pointer to chart values.
+    frame: egui::Rect,
 }
 impl Default for PlotState {
     fn default() -> Self {
@@ -72,6 +81,9 @@ impl Default for PlotState {
             all_time: false,
             wheel: 0.,
             wheel_quiet: 0.,
+            cursors: None,
+            grab: None,
+            frame: egui::Rect::NOTHING,
         }
     }
 }
@@ -247,7 +259,38 @@ fn plot_view(
         if clock.is_some() {
             ui.checkbox(&mut state.clock, tr(en, "Gerçek saat", "Clock time"));
         }
+        let mut on = state.cursors.is_some();
+        if ui
+            .checkbox(&mut on, tr(en, "İmleçler", "Cursors"))
+            .on_hover_text(tr(
+                en,
+                "Osiloskoptaki gibi iki dikey (X1, X2) ve iki yatay (Y1, Y2) çizgi. Çizgiyi fareyle tutup sürükleyin; aradaki süre ve değer farkı grafiğin üstünde yazılır.",
+                "Two vertical (X1, X2) and two horizontal (Y1, Y2) lines like on a scope. Drag a line with the mouse; the time and value difference is shown above the chart.",
+            ))
+            .changed()
+        {
+            state.cursors = on.then(|| {
+                let [x0, x1, y0, y1] = state.bounds;
+                [
+                    x0 + (x1 - x0) * 0.3,
+                    x0 + (x1 - x0) * 0.7,
+                    y0 + (y1 - y0) * 0.7,
+                    y0 + (y1 - y0) * 0.3,
+                ]
+            });
+            state.grab = None;
+        }
     });
+    if let Some(cur) = state.cursors {
+        cursor_readout(
+            ui,
+            series,
+            state,
+            cur,
+            en,
+            if state.clock { clock } else { None },
+        );
+    }
     egui::ScrollArea::horizontal()
         .id_salt((id, "legend"))
         .max_height(50.)
@@ -338,11 +381,60 @@ fn plot_view(
         rh += 1.;
     }
     let serial_scale = (yhi - ylo) / (rh - rl);
+    // Cursor lines are grabbed with the mouse; while one is held the chart does not pan.
+    if let Some(cur) = state.cursors.as_mut()
+        && state.frame.is_positive()
+    {
+        let f = state.frame;
+        let [b0, b1, b2, b3] = state.bounds;
+        let sx = |x: f64| f.left() + ((x - b0) / (b1 - b0).max(1e-12)) as f32 * f.width();
+        let sy = |y: f64| f.bottom() - ((y - b2) / (b3 - b2).max(1e-300)) as f32 * f.height();
+        let (pressed, down, pos) = ui.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.interact_pos().or(i.pointer.hover_pos()),
+            )
+        });
+        let near = pos.filter(|p| f.expand(4.).contains(*p)).and_then(|p| {
+            [
+                (sx(cur[0]) - p.x).abs(),
+                (sx(cur[1]) - p.x).abs(),
+                (sy(cur[2]) - p.y).abs(),
+                (sy(cur[3]) - p.y).abs(),
+            ]
+            .into_iter()
+            .enumerate()
+            .filter(|(_, d)| *d <= 7.)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+        });
+        if pressed {
+            state.grab = near;
+        }
+        if !down {
+            state.grab = None;
+        }
+        if let Some(i) = state.grab.or(near) {
+            ui.ctx().set_cursor_icon(if i < 2 {
+                egui::CursorIcon::ResizeHorizontal
+            } else {
+                egui::CursorIcon::ResizeVertical
+            });
+        }
+        if let (Some(i), Some(p)) = (state.grab, pos) {
+            if i < 2 {
+                cur[i] = b0 + ((p.x - f.left()) / f.width()) as f64 * (b1 - b0);
+            } else {
+                cur[i] = b2 + ((f.bottom() - p.y) / f.height()) as f64 * (b3 - b2);
+            }
+        }
+    }
     let mut plot = Plot::new(id)
         .height(ui.available_height().max(180.))
         .allow_zoom(false)
         .allow_scroll(false)
-        .allow_drag(true)
+        .allow_drag(state.grab.is_none())
         .allow_boxed_zoom(true)
         .allow_double_click_reset(false)
         .show_grid(true)
@@ -472,6 +564,36 @@ fn plot_view(
                 );
             }
         }
+        if let Some(cur) = state.cursors {
+            let xc = Color32::from_rgb(255, 176, 32);
+            let yc = Color32::from_rgb(80, 200, 230);
+            for (i, name) in ["X1", "X2"].iter().enumerate() {
+                p.vline(
+                    VLine::new(*name, cur[i])
+                        .color(xc)
+                        .width(1.5_f32)
+                        .style(egui_plot::LineStyle::dashed_dense()),
+                );
+                p.text(
+                    egui_plot::Text::new(*name, [cur[i], bmax[1]].into(), *name)
+                        .color(xc)
+                        .anchor(egui::Align2::LEFT_TOP),
+                );
+            }
+            for (i, name) in ["Y1", "Y2"].iter().enumerate() {
+                p.hline(
+                    HLine::new(*name, cur[2 + i])
+                        .color(yc)
+                        .width(1.5_f32)
+                        .style(egui_plot::LineStyle::dashed_dense()),
+                );
+                p.text(
+                    egui_plot::Text::new(*name, [bmin[0], cur[2 + i]].into(), *name)
+                        .color(yc)
+                        .anchor(egui::Align2::LEFT_BOTTOM),
+                );
+            }
+        }
         let pointer = p.pointer_coordinate();
         // plot units per screen pixel on the Y axis, to compare distances in pixels
         let y_per_px = bounds.height() / p.response().rect.height().max(1.) as f64;
@@ -515,13 +637,14 @@ fn plot_view(
                 hover.push((dy.abs(), dy, s.key.clone(), s.unit.clone(), point, s.color));
             }
         }
-        if p.response().dragged() {
+        if p.response().dragged() && state.grab.is_none() {
             interacting = true;
             state.auto_y = false;
         }
     });
     let bounds = response.transform.bounds();
     state.screen = response.response.rect;
+    state.frame = *response.transform.frame();
     let min = bounds.min();
     let max = bounds.max();
     state.bounds = [min[0], max[0], min[1], max[1]];
@@ -1377,7 +1500,9 @@ impl ScopeApp {
                     numeric(ui, tr(en, "Üst limit", "High limit"), &mut self.config.high);
                     ui.checkbox(&mut self.config.sound, tr(en, "Sesli uyarı", "Sound alert"));
                     ui.separator();
-                    if action(
+                    // As wide as the Pause + End test row below, so the buttons line up.
+                    let wide = 180. + ui.spacing().item_spacing.x;
+                    if action_width(
                         ui,
                         tr(
                             en,
@@ -1390,6 +1515,7 @@ impl ScopeApp {
                         ),
                         [40, 77, 62],
                         !self.running && !self.busy,
+                        wide,
                     ) {
                         self.busy = true;
                         self.engine.send(Command::Start(self.config.clone()));
@@ -1415,7 +1541,10 @@ impl ScopeApp {
                         }
                     });
                     if ui
-                        .button(tr(en, "İstatistiği sıfırla", "Reset statistics"))
+                        .add(
+                            egui::Button::new(tr(en, "İstatistiği sıfırla", "Reset statistics"))
+                                .min_size(Vec2::new(wide, 24.)),
+                        )
                         .clicked()
                     {
                         for s in self.series.values_mut() {
@@ -2089,6 +2218,100 @@ impl eframe::App for ScopeApp {
     }
 }
 
+/// Scope style cursor readout: time and value at X1/X2, their differences, and Y1/Y2.
+fn cursor_readout(
+    ui: &mut egui::Ui,
+    series: &BTreeMap<String, Series>,
+    state: &PlotState,
+    cur: [f64; 4],
+    en: bool,
+    clock: Option<f64>,
+) {
+    let time = |t: f64| match clock {
+        Some(c) => chrono::DateTime::from_timestamp_millis(((c + t) * 1000.) as i64)
+            .map(|d| {
+                d.with_timezone(&chrono::Local)
+                    .format("%H:%M:%S%.3f")
+                    .to_string()
+            })
+            .unwrap_or_default(),
+        None => crate::model::format_seconds(t, en),
+    };
+    let (x1, x2) = (cur[0], cur[1]);
+    let dt = x2 - x1;
+    let xc = Color32::from_rgb(255, 176, 32);
+    let yc = Color32::from_rgb(80, 200, 230);
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "X1 {}   X2 {}   Δt {}   1/Δt {}",
+                    time(x1),
+                    time(x2),
+                    format_value(sig(dt), "s"),
+                    if dt.abs() > 0. {
+                        format_value(sig(1. / dt.abs()), "Hz")
+                    } else {
+                        "—".into()
+                    }
+                ))
+                .monospace()
+                .color(xc),
+            );
+            ui.separator();
+            ui.label(
+                RichText::new(format!(
+                    "Y1 {}   Y2 {}   ΔY {}",
+                    format_value(sig(cur[2]), &state.unit),
+                    format_value(sig(cur[3]), &state.unit),
+                    format_value(sig(cur[3] - cur[2]), &state.unit)
+                ))
+                .monospace()
+                .color(yc),
+            );
+        });
+        egui::ScrollArea::vertical()
+            .id_salt("cursor_values")
+            .max_height(84.)
+            .show(ui, |ui| {
+                egui::Grid::new("cursor_grid").striped(true).show(ui, |ui| {
+                    for h in [
+                        tr(en, "Seri", "Series"),
+                        "X1",
+                        "X2",
+                        "Δ (X2 − X1)",
+                        tr(en, "Eğim Δ/Δt", "Slope Δ/Δt"),
+                    ] {
+                        ui.small(h);
+                    }
+                    ui.end_row();
+                    for s in series.values().filter(|s| s.visible) {
+                        let at = |x: f64| s.nearest(x).map_or(f64::NAN, |p| p[1]);
+                        let (a, b) = (at(x1), at(x2));
+                        let unit = s.unit.as_str();
+                        ui.label(RichText::new(&s.key).color(c(s.color)));
+                        ui.monospace(format_value(a, unit));
+                        ui.monospace(format_value(b, unit));
+                        ui.monospace(format_value(sig(b - a), unit));
+                        ui.monospace(if dt.abs() > 0. {
+                            format!("{}/s", format_value(sig((b - a) / dt), unit))
+                        } else {
+                            "—".into()
+                        });
+                        ui.end_row();
+                    }
+                });
+            });
+    });
+}
+/// Cursor values are read off by eye; five significant digits are plenty.
+fn sig(v: f64) -> f64 {
+    if v == 0. || !v.is_finite() {
+        return v;
+    }
+    let p = 10f64.powi(4 - v.abs().log10().floor() as i32);
+    (v * p).round() / p
+}
 /// Unit of the time axis for a visible span: seconds, minutes or hours.
 fn time_axis_unit(span: f64, en: bool) -> (f64, &'static str) {
     if span > 3. * 3600. {

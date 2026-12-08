@@ -46,7 +46,8 @@ Akıllı Uygulama Denetimi'ni kapatmak bilgisayarın tüm imzasız programlara k
 7. **Grafiği temizle** ve terminalin temizleme düğmesi yalnızca ekrandaki geçmişi temizler. Açık kayıt dosyası ve toplam istatistikler korunur.
 8. **Kayıt görüntüleyici** mevcut ScopeRec CSV dosyalarını ve yanlarındaki olay/seri dosyalarını birlikte açar; olay satırına basarak ilgili zamana gidilir. Limit analizi ve kayıt istatistikleri aynı ekrandadır.
 
-9. **CSV kaydı** test sırasında da açılabilir. Açıldığı anda grafikteki o ana kadarki okumalar ve olaylar dosyanın başına yazılır, kayıt oradan devam eder. **Grafiği temizle** ile silinen ya da bellek sınırını aşan eski noktalar dosyaya eklenemez.
+9. **İmleçler** (osiloskoptaki cursor gibi): iki dikey (X1, X2) ve iki yatay (Y1, Y2) çizgi açar. Çizgiyi fareyle tutup sürükleyin. Grafiğin üstünde Δt, 1/Δt, ΔY ve her görünen çizgi için X1/X2'deki değer, aradaki fark ve eğim (Δ/Δt) yazılır. Örneğin bir gerilim çöküşünün süresi X1'i düşüşün başına, X2'yi sonuna koyarak okunur.
+10. **CSV kaydı** test sırasında da açılabilir. Açıldığı anda grafikteki o ana kadarki okumalar ve olaylar dosyanın başına yazılır, kayıt oradan devam eder. **Grafiği temizle** ile silinen ya da bellek sınırını aşan eski noktalar dosyaya eklenemez.
 
 ## Osiloskop ayarları ve ölçüm doğruluğu
 

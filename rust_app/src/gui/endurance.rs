@@ -177,6 +177,16 @@ impl Endurance {
             1 => {
                 let elapsed = self.start.unwrap().elapsed().as_secs_f64();
                 anyhow::ensure!(app.running, "measurement stopped unexpectedly");
+                if elapsed > 2. && app.plot.cursors.is_none() {
+                    // Exercise the measurement cursors; they also appear in interface.png.
+                    let [x0, x1, y0, y1] = app.plot.bounds;
+                    app.plot.cursors = Some([
+                        x0 + (x1 - x0) * 0.3,
+                        x0 + (x1 - x0) * 0.7,
+                        y0 + (y1 - y0) * 0.7,
+                        y0 + (y1 - y0) * 0.3,
+                    ]);
+                }
                 if elapsed > 3. && !self.capture_requested {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
                         egui::UserData::default(),
