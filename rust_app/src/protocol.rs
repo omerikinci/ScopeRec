@@ -135,6 +135,51 @@ pub fn measure(
         })
         .collect()
 }
+/// Front panel settings that change what the measurements mean: vertical scale and
+/// offset of each channel and the timebase. Queried now and then so a knob turned
+/// during a test shows up as an event in the log.
+pub fn setting_queries(dialect: Dialect, ch: usize) -> Vec<(String, String)> {
+    match dialect {
+        Dialect::Siglent => vec![
+            (format!("C{ch} V/div"), format!("C{ch}:VDIV?")),
+            (format!("C{ch} offset"), format!("C{ch}:OFST?")),
+        ],
+        // Older Tektronix scopes (TDS/TBS) have no offset, only a position in divisions.
+        Dialect::Tektronix => vec![(format!("C{ch} V/div"), format!("CH{ch}:SCAle?"))],
+        _ => vec![
+            (format!("C{ch} V/div"), format!(":CHANnel{ch}:SCALe?")),
+            (format!("C{ch} offset"), format!(":CHANnel{ch}:OFFSet?")),
+        ],
+    }
+}
+pub fn timebase_query(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Siglent => "TDIV?",
+        Dialect::Rigol => ":TIMebase:MAIN:SCALe?",
+        Dialect::Tektronix => "HORizontal:MAIn:SCAle?",
+        _ => ":TIMebase:SCALe?",
+    }
+}
+pub fn read_settings(
+    client: &mut dyn Instrument,
+    dialect: Dialect,
+    channels: &[bool; 4],
+) -> Result<Vec<(String, f64)>> {
+    let mut out = vec![];
+    for (i, on) in channels.iter().enumerate() {
+        if !on {
+            continue;
+        }
+        for (name, q) in setting_queries(dialect, i + 1) {
+            out.push((name, number(&client.text(&q)?)));
+        }
+    }
+    out.push((
+        "T/div".into(),
+        number(&client.text(timebase_query(dialect))?),
+    ));
+    Ok(out)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +191,9 @@ mod tests {
         assert!(number("****").is_nan());
         assert!(number("9.9e37").is_nan());
         assert_eq!(number("FREQ,1.2E+3Hz"), 1200.);
+        assert_eq!(number("C1:VDIV 2.00E+00V"), 2.);
+        assert_eq!(number("TDIV 1.00E-03S"), 0.001);
+        assert_eq!(number("C2:OFST -1.00E+01V"), -10.);
     }
     #[test]
     fn vendor_commands() {

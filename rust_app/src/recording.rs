@@ -70,8 +70,18 @@ impl Recorder {
         Ok(result)
     }
     pub fn sample(&mut self, t: f64, values: &[f64]) -> Result<()> {
+        self.sample_at(Local::now(), t, values)
+    }
+    /// Writes a row with a given wall clock; used to back-fill the history that was
+    /// measured before recording was switched on.
+    pub fn sample_at(
+        &mut self,
+        clock: chrono::DateTime<Local>,
+        t: f64,
+        values: &[f64],
+    ) -> Result<()> {
         let mut row = vec![
-            Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+            clock.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
             format!("{t:.6}"),
         ];
         row.extend(values.iter().map(|v| {
@@ -85,7 +95,10 @@ impl Recorder {
         self.periodic_flush()
     }
     pub fn event(&mut self, event: &Event) -> Result<()> {
-        let clock = Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+        self.event_at(Local::now(), event)
+    }
+    pub fn event_at(&mut self, clock: chrono::DateTime<Local>, event: &Event) -> Result<()> {
+        let clock = clock.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
         writeln!(self.log, "{clock}\t{:.6}\t{}", event.t, event.text)?;
         self.events.write_record([
             clock,

@@ -498,6 +498,116 @@ impl Event {
         }
     }
 }
+/// Event and status texts are stored bilingual ("Bağlandı / Connected: detail") so
+/// recordings stay readable in both languages; the UI shows only the chosen language.
+pub fn localize(text: &str, en: bool) -> String {
+    let (head, rest) = match text.split_once(": ") {
+        Some((h, r)) if h.contains(" / ") => (h, Some(r)),
+        Some(_) => return text.to_owned(),
+        None => (text, None),
+    };
+    let Some((tr, eng)) = head.split_once(" / ") else {
+        return text.to_owned();
+    };
+    let mut out = (if en { eng } else { tr }).trim().to_owned();
+    if let Some(rest) = rest {
+        let mut rest = rest.to_owned();
+        for (pair, a, b) in [
+            ("okuma / samples", "okuma", "samples"),
+            ("limit dışı / violations", "limit dışı", "violations"),
+        ] {
+            rest = rest.replace(pair, if en { b } else { a });
+        }
+        out.push_str(": ");
+        out.push_str(&rest);
+    }
+    out
+}
+/// Human friendly duration for the time window field: "45 sn", "2 dk", "1,5 saat".
+pub fn format_duration(seconds: f64, en: bool) -> String {
+    let (v, unit) = if seconds >= 86400. && (seconds / 86400.).fract() == 0. {
+        (seconds / 86400., if en { "day" } else { "gün" })
+    } else if seconds >= 3600. {
+        (seconds / 3600., if en { "h" } else { "saat" })
+    } else if seconds >= 60. {
+        (seconds / 60., if en { "min" } else { "dk" })
+    } else {
+        (seconds, if en { "s" } else { "sn" })
+    };
+    let n = format!("{:.2}", v);
+    let n = n.trim_end_matches('0').trim_end_matches('.');
+    format!(
+        "{} {unit}",
+        if en {
+            n.to_owned()
+        } else {
+            n.replace('.', ",")
+        }
+    )
+}
+/// Elapsed test time for the cursor box: "12,345 sn", "5 dk 50,6 sn", "1 sa 02 dk 03 sn".
+pub fn format_seconds(t: f64, en: bool) -> String {
+    let dec = |v: String| if en { v } else { v.replace('.', ",") };
+    let (h_u, m_u, s_u) = if en {
+        ("h", "min", "s")
+    } else {
+        ("sa", "dk", "sn")
+    };
+    if !t.is_finite() {
+        return "—".into();
+    }
+    if t.abs() < 60. {
+        return format!("{} {s_u}", dec(format!("{t:.3}")));
+    }
+    let total = t.abs();
+    let h = (total / 3600.).floor();
+    let m = ((total - h * 3600.) / 60.).floor();
+    let sec = total - h * 3600. - m * 60.;
+    let sign = if t < 0. { "-" } else { "" };
+    if h > 0. {
+        format!("{sign}{h:.0} {h_u} {m:02.0} {m_u} {sec:02.0} {s_u}")
+    } else {
+        format!("{sign}{m:.0} {m_u} {} {s_u}", dec(format!("{sec:.1}")))
+    }
+}
+/// Time window steps used by the mouse wheel over the time window field.
+pub const WINDOW_STEPS: [f64; 16] = [
+    5., 10., 15., 30., 60., 120., 300., 600., 900., 1800., 3600., 7200., 14400., 28800., 43200.,
+    86400.,
+];
+pub fn step_window(current: f64, up: bool) -> f64 {
+    if up {
+        WINDOW_STEPS
+            .iter()
+            .copied()
+            .find(|s| *s > current * 1.001)
+            .unwrap_or(current.max(WINDOW_STEPS[WINDOW_STEPS.len() - 1]))
+    } else {
+        WINDOW_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|s| *s < current * 0.999)
+            .unwrap_or(WINDOW_STEPS[0])
+    }
+}
+/// Readable axis title for a measurement unit.
+pub fn quantity(unit: &str, en: bool) -> String {
+    let name = match unit {
+        "V" => tr_pair(en, "Gerilim", "Voltage"),
+        "A" => tr_pair(en, "Akım", "Current"),
+        "Hz" => tr_pair(en, "Frekans", "Frequency"),
+        "s" => tr_pair(en, "Süre", "Duration"),
+        "%" => tr_pair(en, "Oran", "Ratio"),
+        "W" => tr_pair(en, "Güç", "Power"),
+        "" => return tr_pair(en, "Seri değer", "Serial value").to_owned(),
+        _ => return unit.to_owned(),
+    };
+    format!("{name} ({unit})")
+}
+fn tr_pair(en: bool, a: &'static str, b: &'static str) -> &'static str {
+    if en { b } else { a }
+}
 pub fn format_value(v: f64, unit: &str) -> String {
     if !v.is_finite() {
         return "—".into();
@@ -603,5 +713,42 @@ mod tests {
         }
         assert_eq!(colors.len(), 68);
         let _ = color("C0_RMS");
+    }
+    #[test]
+    fn localized_texts_and_durations() {
+        let c = "Bağlandı / Connected: Siglent Technologies,SDS1104X-E";
+        assert_eq!(
+            localize(c, true),
+            "Connected: Siglent Technologies,SDS1104X-E"
+        );
+        assert_eq!(
+            localize(c, false),
+            "Bağlandı: Siglent Technologies,SDS1104X-E"
+        );
+        assert_eq!(localize("Devam / Resume", true), "Resume");
+        assert_eq!(
+            localize("C1_RMS: min 1 V / max 2 V", true),
+            "C1_RMS: min 1 V / max 2 V"
+        );
+        assert_eq!(
+            localize(
+                "Test bitti / Test complete: 3s, 5 okuma / samples, 0 limit dışı / violations",
+                false
+            ),
+            "Test bitti: 3s, 5 okuma, 0 limit dışı"
+        );
+        assert_eq!(format_duration(120., false), "2 dk");
+        assert_eq!(format_duration(90., true), "1.5 min");
+        assert_eq!(format_duration(5400., false), "1,5 saat");
+        assert_eq!(format_duration(30., false), "30 sn");
+        assert_eq!(parse_duration(&format_duration(5400., false)), Some(5400.));
+        assert_eq!(step_window(120., true), 300.);
+        assert_eq!(step_window(120., false), 60.);
+        assert_eq!(step_window(100., false), 60.);
+        assert_eq!(step_window(5., false), 5.);
+        assert_eq!(quantity("V", false), "Gerilim (V)");
+        assert_eq!(format_seconds(12.3456, false), "12,346 sn");
+        assert_eq!(format_seconds(350.603, false), "5 dk 50,6 sn");
+        assert_eq!(format_seconds(3723., true), "1 h 02 min 03 s");
     }
 }

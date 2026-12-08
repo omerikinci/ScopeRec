@@ -46,6 +46,19 @@ Akıllı Uygulama Denetimi'ni kapatmak bilgisayarın tüm imzasız programlara k
 7. **Grafiği temizle** ve terminalin temizleme düğmesi yalnızca ekrandaki geçmişi temizler. Açık kayıt dosyası ve toplam istatistikler korunur.
 8. **Kayıt görüntüleyici** mevcut ScopeRec CSV dosyalarını ve yanlarındaki olay/seri dosyalarını birlikte açar; olay satırına basarak ilgili zamana gidilir. Limit analizi ve kayıt istatistikleri aynı ekrandadır.
 
+9. **CSV kaydı** test sırasında da açılabilir. Açıldığı anda grafikteki o ana kadarki okumalar ve olaylar dosyanın başına yazılır, kayıt oradan devam eder. **Grafiği temizle** ile silinen ya da bellek sınırını aşan eski noktalar dosyaya eklenemez.
+
+## Osiloskop ayarları ve ölçüm doğruluğu
+
+ScopeRec ölçümleri osiloskobun kendi hesapladığı değerlerden okur (Siglent'te `PAVA?`). Bu değerler voltaj biriminde mutlak değerlerdir, V/div değiştirmek ölçeği bozmaz, ama doğruluğu değiştirir:
+
+- **Çözünürlük:** Osiloskobun ADC'si 8 bittir; Siglent SDS1000X-E'de bir bölme 25 seviyedir. 5 V/div'de en küçük adım 0,2 V, 1 V/div'de 0,04 V olur. MAX, MIN ve PKPK bu adımlarla değişir; RMS ve MEAN çok noktanın ortalaması olduğu için daha ince sonuç verir.
+- **Ekran dışı sinyal:** Sinyal ekranın üstüne/altına taşarsa osiloskop `****` döndürür. ScopeRec bunu olaylara "Geçersiz ölçüm" olarak yazar ve grafikte boşluk bırakır.
+- **İdeal ayar:** Sinyal ekranın yaklaşık 6–8 bölmesini kaplasın, taşmasın. DC hatta küçük dalgalanmayı izlemek için kanal ofsetiyle hattı ekran ortasına alıp V/div'i küçültün (ör. 12 V hat için ofset −12 V, 0,2–0,5 V/div) ya da AC kuplaj kullanın; bu durumda MEAN/RMS DC değeri vermez, yalnızca dalgalanmayı ölçer.
+- **Zaman ekseni (T/div):** Ölçümler ekrandaki kayıt üzerinden hesaplanır. FREQ/PER/DUTY için ekranda en az 2–3 periyot olmalıdır. MAX/MIN'in iki okuma arasındaki kısa sıçramaları kaçırmaması için ekranın kapladığı süre (14 × T/div) okuma aralığına yakın olmalıdır; ör. 250 ms aralıkta 20 ms/div.
+
+ScopeRec Rust test sırasında her 3 saniyede kanalların V/div ve ofsetini ve T/div'i okur. İlk değerleri ve her değişikliği olaylara "Ayar değişti: C1 V/div 2 V → 5 V" biçiminde yazar; böylece kayıtta değerlerin hangi ayarla alındığı görülür. Bu sorgulara cevap vermeyen cihazlarda takip kendiliğinden kapanır.
+
 ## Bağımsız sanal osiloskop
 
 ```sh

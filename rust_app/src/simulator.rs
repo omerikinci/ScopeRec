@@ -123,6 +123,19 @@ impl SimClient {
         if c.ends_with(":OFST?") {
             return Ok(format!("{}\n", -0.01 * ch as f64).into_bytes());
         }
+        if c.ends_with(":SCALE?") && !c.contains("TIM") && !c.starts_with("HOR")
+            || c.ends_with(":OFFSET?")
+        {
+            let v = if c.ends_with(":OFFSET?") {
+                -0.01 * ch as f64
+            } else {
+                self.config.amplitude * (1. + ch as f64 * 0.05) / 8.
+            };
+            return Ok(format!("{v}\n").into_bytes());
+        }
+        if c == "TDIV?" || c.ends_with(":SCALE?") {
+            return Ok(b"1.00E-03\n".to_vec());
+        }
         if c == "SARA?" {
             return Ok(b"1000000\n".to_vec());
         }

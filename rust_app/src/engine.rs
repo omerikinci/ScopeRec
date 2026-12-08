@@ -44,7 +44,20 @@ pub enum Command {
     /// unconnected worker opens the selected LAN/USB device, not a stale one.
     Screenshot(Config, PathBuf),
     Raw(Config, String),
+    /// Switches recording on (with the samples and events measured so far, so the
+    /// file starts at the beginning of the test) or off during a running test.
+    Record(bool),
     Shutdown,
+}
+/// Rows kept while a test runs without recording, so recording switched on later
+/// can start the file at the beginning of the test.
+const BACKLOG_ROWS: usize = 2_000_000;
+const BACKLOG_EVENTS: usize = 20_000;
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SettingTrack {
+    Untried,
+    Supported,
+    Unsupported,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveOptions {
@@ -86,6 +99,7 @@ pub enum EngineEvent {
         violations: u64,
     },
     Screenshot(PathBuf),
+    Recording(Option<PathBuf>),
     Error(String),
     Closed,
 }
@@ -150,6 +164,16 @@ struct Worker {
     alarm_t: f64,
     next: Instant,
     retry: usize,
+    /// Last read scope settings (V/div, offset, T/div) and when they were read.
+    settings: Vec<(String, f64)>,
+    settings_at: Option<Instant>,
+    /// Whether the connected scope answers the setting queries. Once it answered,
+    /// a failure is a link problem; a scope that never answered is not asked again.
+    track: SettingTrack,
+    backlog: std::collections::VecDeque<(chrono::DateTime<chrono::Local>, f64, Vec<f64>)>,
+    backlog_events: std::collections::VecDeque<(chrono::DateTime<chrono::Local>, Event)>,
+    /// Measurements currently reporting an invalid value ("****").
+    invalid: std::collections::BTreeSet<String>,
 }
 impl Worker {
     fn new(
@@ -178,16 +202,28 @@ impl Worker {
             alarm_t: 0.,
             next: Instant::now(),
             retry: 0,
+            settings: vec![],
+            settings_at: None,
+            track: SettingTrack::Untried,
+            backlog: Default::default(),
+            backlog_events: Default::default(),
+            invalid: Default::default(),
         }
     }
     fn t(&self) -> f64 {
         self.origin.map_or(0., |o| o.elapsed().as_secs_f64())
     }
     fn event(&mut self, event: Event) {
-        if let Some(r) = self.recorder.as_mut()
-            && let Err(e) = r.event(&event)
-        {
-            let _ = self.tx.send(EngineEvent::Error(format!("Recording: {e}")));
+        if let Some(r) = self.recorder.as_mut() {
+            if let Err(e) = r.event(&event) {
+                let _ = self.tx.send(EngineEvent::Error(format!("Recording: {e}")));
+            }
+        } else if self.active {
+            if self.backlog_events.len() >= BACKLOG_EVENTS {
+                self.backlog_events.pop_front();
+            }
+            self.backlog_events
+                .push_back((chrono::Local::now(), event.clone()));
         }
         let _ = self.tx.send(EngineEvent::Log(event));
     }
@@ -206,6 +242,7 @@ impl Worker {
         self.idn = id.clone();
         self.client = Some(client);
         self.retry = 0;
+        self.settings_at = None;
         let _ = self
             .tx
             .send(EngineEvent::Connected(id.clone(), self.dialect));
@@ -225,6 +262,8 @@ impl Worker {
     fn end(&mut self) {
         self.running = false;
         self.client = None;
+        self.backlog.clear();
+        self.backlog_events.clear();
         if self.active {
             let t = self.t();
             let mut stats = self.stats.clone();
@@ -245,7 +284,7 @@ impl Worker {
                 t,
                 "summary",
                 format!(
-                    "Test bitti / Complete: {t:.2}s, {} readings, {} violations",
+                    "Test bitti / Test complete: {t:.2}s, {} okuma / samples, {} limit dışı / violations",
                     self.samples, self.violations
                 ),
             ));
@@ -261,6 +300,7 @@ impl Worker {
         match c {
             Command::Connect(config) => {
                 self.client = None;
+                self.track = SettingTrack::Untried;
                 self.config = config;
                 self.connect()?;
             }
@@ -273,7 +313,7 @@ impl Worker {
                 if !config.channels.iter().any(|x| *x) || config.params.is_empty() {
                     bail!("Select a channel and measurement");
                 }
-                self.config = config;
+                let previous = std::mem::replace(&mut self.config, config);
                 self.cancel.store(false, Ordering::SeqCst);
                 // Auto re-detects from the last *IDN? instead of keeping an old forced dialect.
                 if self.config.dialect != Dialect::Auto || !self.idn.is_empty() {
@@ -293,6 +333,17 @@ impl Worker {
                     self.stats = keys.iter().map(|k| (k.clone(), Stats::default())).collect();
                     self.recorder = recorder;
                     self.active = true;
+                    self.settings.clear();
+                    self.settings_at = None;
+                    self.invalid.clear();
+                    self.backlog.clear();
+                    self.backlog_events.clear();
+                    if self.config.connection != previous.connection
+                        || self.config.address != previous.address
+                        || self.config.usb != previous.usb
+                    {
+                        self.track = SettingTrack::Untried;
+                    }
                     self.alarm = None;
                     let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                     shared.origin = self.origin.unwrap();
@@ -322,6 +373,7 @@ impl Worker {
                 let _ = self.tx.send(EngineEvent::Paused);
             }
             Command::End => self.end(),
+            Command::Record(on) => self.record(on)?,
             Command::ResetStats => {
                 for s in self.stats.values_mut() {
                     *s = Stats::default();
@@ -411,8 +463,16 @@ impl Worker {
         for (k, v) in &values {
             self.stats.entry(k.clone()).or_default().add(*v);
         }
+        self.check_invalid(t, &values);
+
+        let row: Vec<f64> = values.iter().map(|(_, v)| *v).collect();
         if let Some(r) = self.recorder.as_mut() {
-            r.sample(t, &values.iter().map(|(_, v)| *v).collect::<Vec<_>>())?;
+            r.sample(t, &row)?;
+        } else {
+            if self.backlog.len() >= BACKLOG_ROWS {
+                self.backlog.pop_front();
+            }
+            self.backlog.push_back((chrono::Local::now(), t, row));
         }
         self.samples += 1;
         if self.config.limit
@@ -445,6 +505,164 @@ impl Worker {
             }
         }
         let _ = self.tx.send(EngineEvent::Sample { t, values });
+        self.check_settings(t)
+    }
+    fn record(&mut self, on: bool) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        if on && self.recorder.is_none() {
+            let keys = self.config.keys();
+            let mut cfg = self.config.clone();
+            cfg.record = true;
+            let mut r = Recorder::new(&cfg, &keys)?;
+            let rows = self.backlog.len();
+            for (clock, t, values) in &self.backlog {
+                if values.len() == keys.len() {
+                    r.sample_at(*clock, *t, values)?;
+                }
+            }
+            for (clock, e) in &self.backlog_events {
+                r.event_at(*clock, e)?;
+            }
+            r.flush()?;
+            self.backlog.clear();
+            self.backlog_events.clear();
+            self.config.record = true;
+            let stem = r.stem.clone();
+            self.recorder = Some(r);
+            self.shared.lock().unwrap_or_else(|e| e.into_inner()).stem = Some(stem.clone());
+            self.event(Event::new(
+                self.t(),
+                "info",
+                format!(
+                    "Kayıt başlatıldı, önceki {rows} okuma dosyaya yazıldı / Recording started, {rows} earlier readings written: {}",
+                    stem.display()
+                ),
+            ));
+            let _ = self.tx.send(EngineEvent::Recording(Some(stem)));
+        } else if !on && self.recorder.is_some() {
+            self.event(Event::new(
+                self.t(),
+                "info",
+                "Kayıt durduruldu / Recording stopped",
+            ));
+            if let Some(mut r) = self.recorder.take() {
+                r.flush()?;
+            }
+            self.config.record = false;
+            self.shared.lock().unwrap_or_else(|e| e.into_inner()).stem = None;
+            let _ = self.tx.send(EngineEvent::Recording(None));
+        } else {
+            let _ = self.tx.send(EngineEvent::Recording(
+                self.recorder.as_ref().map(|r| r.stem.clone()),
+            ));
+        }
+        Ok(())
+    }
+    /// Logs when a measurement starts or stops returning "****": the scope does this
+    /// when the trace is clipped or too small on screen for that measurement.
+    fn check_invalid(&mut self, t: f64, values: &[(String, f64)]) {
+        for (k, v) in values {
+            if !v.is_finite() && self.invalid.insert(k.clone()) {
+                self.event(Event::new(
+                    t,
+                    "warning",
+                    format!("Geçersiz ölçüm, sinyal ekran dışında olabilir / Invalid reading, signal may be off screen: {k}"),
+                ));
+            } else if v.is_finite() && self.invalid.remove(k) {
+                self.event(Event::new(
+                    t,
+                    "info",
+                    format!("Ölçüm geçerli / Reading valid again: {k}"),
+                ));
+            }
+        }
+    }
+    /// Reads V/div, offset and T/div every few seconds and logs any change, so a scale
+    /// changed on the scope during a test is visible next to the data it affects.
+    fn check_settings(&mut self, t: f64) -> Result<()> {
+        if self.track == SettingTrack::Unsupported
+            || self
+                .settings_at
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
+        {
+            return Ok(());
+        }
+        self.settings_at = Some(Instant::now());
+        let Some(client) = self.client.as_mut() else {
+            return Ok(());
+        };
+        let probing = self.track == SettingTrack::Untried;
+        if probing {
+            // A scope that does not know these commands stays silent; do not wait 10 s.
+            client.set_timeout(Duration::from_millis(1500));
+        }
+        let read =
+            crate::protocol::read_settings(client.as_mut(), self.dialect, &self.config.channels);
+        if probing {
+            client.set_timeout(Duration::from_secs(10));
+        }
+        if self.cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let now = match read {
+            Ok(v) if v.iter().all(|(_, x)| x.is_finite()) => v,
+            Err(e) if !probing => return Err(e),
+            other => {
+                self.track = SettingTrack::Unsupported;
+                if other.is_err() {
+                    // A late reply could be read as the next measurement; open a fresh link.
+                    self.client = None;
+                }
+                self.event(Event::new(
+                    t,
+                    "info",
+                    "Osiloskop ayarları okunamadı, ayar takibi kapalı / Scope settings not readable, setting tracking off",
+                ));
+                return Ok(());
+            }
+        };
+        self.track = SettingTrack::Supported;
+        let show = |name: &str, v: f64| {
+            let unit = if name == "T/div" { "s" } else { "V" };
+            format!("{name} {}", crate::model::format_value(v, unit))
+        };
+        if self.settings.is_empty() {
+            let text = now
+                .iter()
+                .map(|(n, v)| show(n, *v))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.event(Event::new(
+                t,
+                "setting",
+                format!("Osiloskop ayarları / Scope settings: {text}"),
+            ));
+        } else {
+            let changes: Vec<_> = now
+                .iter()
+                .filter_map(|(n, v)| {
+                    let old = self.settings.iter().find(|(m, _)| m == n)?.1;
+                    ((old - v).abs() > 1e-9 * old.abs().max(v.abs()).max(1e-12)).then(|| {
+                        let unit = if n == "T/div" { "s" } else { "V" };
+                        format!(
+                            "{n} {} → {}",
+                            crate::model::format_value(old, unit),
+                            crate::model::format_value(*v, unit)
+                        )
+                    })
+                })
+                .collect();
+            if !changes.is_empty() {
+                self.event(Event::new(
+                    t,
+                    "setting",
+                    format!("Ayar değişti / Setting changed: {}", changes.join(", ")),
+                ));
+            }
+        }
+        self.settings = now;
         Ok(())
     }
     fn run(mut self) {

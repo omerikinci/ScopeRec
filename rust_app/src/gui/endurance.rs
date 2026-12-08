@@ -195,7 +195,7 @@ impl Endurance {
                 let period = (elapsed / 15.) as i64;
                 if period != self.period {
                     self.period = period;
-                    app.plot.all(elapsed);
+                    app.plot.all(elapsed, true);
                     app.plot.shift(-0.25);
                     app.plot.auto_y = true;
                     app.plot.follow = true;
@@ -289,7 +289,7 @@ impl Endurance {
                 true,
                 Some("V"),
             )?;
-            app.viewer_plot.all(recording.duration);
+            app.viewer_plot.all(recording.duration, false);
             app.viewer = Some(recording);
             app.tab = 2;
         }

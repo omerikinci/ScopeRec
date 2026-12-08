@@ -211,6 +211,62 @@ fn recording_pause_resume_limits_and_markers_share_one_file() {
 }
 
 #[test]
+fn recording_switched_on_mid_test_keeps_earlier_readings_and_logs_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        connection: Connection::Simulator,
+        interval_ms: 40,
+        record: false,
+        directory: dir.path().into(),
+        ..Default::default()
+    };
+    let keys = cfg.keys();
+    let engine = Engine::new(engine::shared_run());
+    engine.send(Command::Start(cfg));
+    wait(&engine, |e| {
+        matches!(e, EngineEvent::Started { stem: None, .. })
+    });
+    let mut rows = vec![];
+    let mut settings_logged = false;
+    while rows.len() < 6 {
+        match wait(&engine, |e| {
+            matches!(e, EngineEvent::Sample { .. } | EngineEvent::Log(_))
+        }) {
+            EngineEvent::Sample { t, values } => {
+                rows.push((t, values.into_iter().map(|(_, v)| v).collect::<Vec<_>>()))
+            }
+            EngineEvent::Log(e) => {
+                settings_logged |= e.kind == "setting" && e.text.contains("V/div");
+            }
+            _ => {}
+        }
+    }
+    assert!(settings_logged, "first setting read must be logged");
+    let earlier = rows.len();
+    engine.send(Command::Record(true));
+    let stem = match wait(&engine, |e| matches!(e, EngineEvent::Recording(_))) {
+        EngineEvent::Recording(Some(p)) => p,
+        _ => panic!("recording did not start"),
+    };
+    for _ in 0..3 {
+        wait(&engine, |e| matches!(e, EngineEvent::Sample { .. }));
+    }
+    engine.send(Command::End);
+    wait(&engine, |e| matches!(e, EngineEvent::Ended { .. }));
+    let r = Recording::load(&suffix(&stem, ".csv")).unwrap();
+    let n = r.series[&keys[0]].stats.count as usize;
+    assert!(n >= earlier + 3, "{n} rows, {earlier} earlier");
+    let times: Vec<_> = r.series[&keys[0]].points.iter().map(|p| p[0]).collect();
+    assert!(times.windows(2).all(|p| p[1] > p[0]));
+    assert!(
+        r.events
+            .iter()
+            .any(|e| e.text.contains("Recording started"))
+    );
+    engine.send(Command::Shutdown);
+}
+
+#[test]
 fn engine_reconnects_after_simulated_cable_loss() {
     let server = SimServer::start(
         "127.0.0.1:0",
@@ -231,7 +287,9 @@ fn engine_reconnects_after_simulated_cable_loss() {
     let mut reconnects = 0;
     let mut samples = 0;
     let until = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < until && reconnects < 2 {
+    // Setting queries share the link, so the first connection may end before a
+    // second sample; keep going until both reconnects and samples are seen.
+    while Instant::now() < until && (reconnects < 2 || samples < 2) {
         let e = engine.events.recv_timeout(Duration::from_secs(2)).unwrap();
         match e {
             EngineEvent::Connected(..) => reconnects += 1,
@@ -417,6 +475,61 @@ fn limit_recovery_is_logged_at_the_time_it_happens() {
     assert!(recovery.t > limit.t);
     assert!((recovery.duration - (recovery.t - limit.t)).abs() < 1e-9);
     assert!((recovery.span().0 - limit.t).abs() < 1e-9);
+    engine.send(Command::End);
+    wait(&engine, |e| matches!(e, EngineEvent::Ended { .. }));
+}
+
+#[test]
+fn scope_without_setting_queries_keeps_measuring() {
+    // Answers *IDN? and PAVA only; setting queries get no reply, like a scope that
+    // does not know them.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut writer = stream.try_clone().unwrap();
+                for line in BufReader::new(stream).lines() {
+                    let Ok(line) = line else { break };
+                    let reply = if line.contains("*IDN?") {
+                        "Siglent Technologies,SDS1104X-E,X,1\n".to_owned()
+                    } else if line.contains("PAVA?") {
+                        "C1:PAVA RMS,1.0E+00,PKPK,2.0E+00,MEAN,5.0E-01\n".to_owned()
+                    } else {
+                        continue;
+                    };
+                    if writer.write_all(reply.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let engine = Engine::new(engine::shared_run());
+    engine.send(Command::Start(Config {
+        connection: Connection::Lan,
+        address,
+        interval_ms: 40,
+        ..Default::default()
+    }));
+    let mut samples = 0;
+    let mut off_logged = false;
+    let until = Instant::now() + Duration::from_secs(9);
+    while Instant::now() < until && (samples < 20 || !off_logged) {
+        match engine.events.recv_timeout(Duration::from_secs(3)).unwrap() {
+            EngineEvent::Sample { .. } => samples += 1,
+            EngineEvent::Log(e) => {
+                assert_ne!(e.kind, "error", "{}", e.text);
+                off_logged |= e.text.contains("setting tracking off");
+            }
+            EngineEvent::Error(e) => panic!("{e}"),
+            _ => {}
+        }
+    }
+    assert!(
+        off_logged && samples >= 20,
+        "{samples} samples, off logged {off_logged}"
+    );
     engine.send(Command::End);
     wait(&engine, |e| matches!(e, EngineEvent::Ended { .. }));
 }

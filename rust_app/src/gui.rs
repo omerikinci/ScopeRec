@@ -52,6 +52,10 @@ pub struct PlotState {
     pub clock: bool,
     pub window_text: String,
     pub screen: egui::Rect,
+    /// "All time" keeps the whole history in view and keeps growing with new data.
+    pub all_time: bool,
+    wheel: f32,
+    wheel_quiet: f64,
 }
 impl Default for PlotState {
     fn default() -> Self {
@@ -63,8 +67,11 @@ impl Default for PlotState {
             bounds: [0., 120., -1., 1.],
             unit: "V".into(),
             clock: false,
-            window_text: "120 s".into(),
+            window_text: String::new(),
             screen: egui::Rect::NOTHING,
+            all_time: false,
+            wheel: 0.,
+            wheel_quiet: 0.,
         }
     }
 }
@@ -74,9 +81,12 @@ impl PlotState {
         let lo = (self.bounds[0] + w * amount).max(0.);
         self.request = Some((lo, lo + w));
         self.follow = false;
+        self.all_time = false;
     }
-    pub fn all(&mut self, last: f64) {
-        self.follow = false;
+    /// Whole history; on a live chart it keeps growing with new readings.
+    pub fn all(&mut self, last: f64, live: bool) {
+        self.follow = live;
+        self.all_time = live;
         self.auto_y = true;
         self.request = Some((0., last.max(5.)));
     }
@@ -84,6 +94,8 @@ impl PlotState {
 
 struct PlotOptions {
     en: bool,
+    /// Live measurement chart (follows new readings) rather than a saved recording.
+    live: bool,
     clock: Option<f64>,
     /// Limit lines and the unit they belong to; drawn only on a chart showing that unit.
     limits: Option<(String, Option<f64>, Option<f64>)>,
@@ -96,14 +108,24 @@ fn plot_view(
     state: &mut PlotState,
     options: PlotOptions,
 ) {
-    let PlotOptions { en, clock, limits } = options;
+    let PlotOptions {
+        en,
+        live,
+        clock,
+        limits,
+    } = options;
     ui.horizontal_wrapped(|ui| {
         for (label, amount) in [("◀◀", -1.), ("◀", -0.25), ("▶", 0.25), ("▶▶", 1.)] {
             if ui.button(label).clicked() {
                 state.shift(amount);
             }
         }
-        ui.checkbox(&mut state.follow, tr(en, "Canlı takip", "Follow live"));
+        if ui
+            .checkbox(&mut state.follow, tr(en, "Canlı takip", "Follow live"))
+            .changed()
+        {
+            state.all_time = false;
+        }
         egui::Frame::new()
             .fill(Color32::from_rgb(37, 62, 72))
             .inner_margin(egui::Margin::symmetric(8, 5))
@@ -112,24 +134,67 @@ fn plot_view(
                     ui.label(
                         RichText::new(tr(en, "Zaman aralığı", "Time window")).color(Color32::WHITE),
                     );
-                    let changed = ui
-                        .add(
-                            egui::DragValue::new(&mut state.window)
-                                .range(5.0..=864000.)
-                                .suffix(" s")
-                                .speed(5.),
-                        )
-                        .changed();
-                    if changed {
-                        state.window_text = format!("{} s", state.window);
-                    }
                     let edit = ui
-                        .add(egui::TextEdit::singleline(&mut state.window_text).desired_width(75.));
+                        .add(egui::TextEdit::singleline(&mut state.window_text).desired_width(80.))
+                        .on_hover_text(tr(
+                            en,
+                            "Fare tekerleği ile değiştirin ya da yazın: 30 sn, 7 dk, 1,5 saat",
+                            "Change with the mouse wheel or type: 30 s, 7 min, 1.5 h",
+                        ));
+                    let mut new_window = None;
                     if (edit.lost_focus()
                         || edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                         && let Some(value) = crate::model::parse_duration(&state.window_text)
                     {
+                        new_window = Some(value);
+                    }
+                    if edit.hovered() {
+                        // One step per wheel notch; trackpad pixels are summed and, after a
+                        // step, ignored briefly so inertia does not skip several presets.
+                        let (events, now) = ui.input(|i| (i.events.clone(), i.time));
+                        for e in events {
+                            if let egui::Event::MouseWheel { unit, delta, .. } = e {
+                                if delta.y == 0. {
+                                    continue;
+                                }
+                                let step = match unit {
+                                    egui::MouseWheelUnit::Point => {
+                                        if now < state.wheel_quiet {
+                                            continue;
+                                        }
+                                        state.wheel += delta.y;
+                                        state.wheel.abs() >= 40.
+                                    }
+                                    _ => true,
+                                };
+                                if step {
+                                    let up = if unit == egui::MouseWheelUnit::Point {
+                                        state.wheel > 0.
+                                    } else {
+                                        delta.y > 0.
+                                    };
+                                    let base = new_window.unwrap_or(state.window);
+                                    new_window = Some(crate::model::step_window(base, up));
+                                    state.wheel = 0.;
+                                    state.wheel_quiet = now + 0.15;
+                                }
+                            }
+                        }
+                    } else {
+                        state.wheel = 0.;
+                    }
+                    if let Some(value) = new_window {
                         state.window = value;
+                        state.all_time = false;
+                        state.window_text = crate::model::format_duration(value, en);
+                        if !state.follow {
+                            // Browsing history (or a recording): keep the end of the view in place.
+                            let end = state.bounds[1];
+                            state.request = Some(((end - value).max(0.), (end - value).max(0.) + value));
+                        }
+                    }
+                    if !edit.has_focus() {
+                        state.window_text = crate::model::format_duration(state.window, en);
                     }
                 });
             });
@@ -138,11 +203,14 @@ fn plot_view(
                 .values()
                 .filter_map(|s| s.points.back().map(|p| p[0]))
                 .fold(5., f64::max);
-            state.all(last);
+            state.all(last, live);
         }
-        if ui.button(tr(en, "Y otomatik", "Auto Y")).clicked() {
-            state.auto_y = true;
-        }
+        ui.checkbox(&mut state.auto_y, tr(en, "Y otomatik", "Auto Y"))
+            .on_hover_text(tr(
+                en,
+                "Açıkken dikey eksen görünen veriye sürekli sığdırılır. Ctrl + tekerlek veya sürükleme kapatır.",
+                "While on, the vertical axis keeps fitting the visible data. Ctrl + wheel or dragging turns it off.",
+            ));
         let mut units: Vec<_> = series
             .values()
             .filter(|s| !s.serial)
@@ -153,17 +221,29 @@ fn plot_view(
         if !units.is_empty() && !units.contains(&state.unit) {
             state.unit = units[0].clone();
         }
-        egui::ComboBox::from_id_salt((id, "unit"))
-            .selected_text(if state.unit.is_empty() {
-                "SER"
-            } else {
-                &state.unit
-            })
-            .show_ui(ui, |ui| {
-                for u in units {
-                    ui.selectable_value(&mut state.unit, u.clone(), u);
-                }
-            });
+        ui.label(tr(en, "Y ekseni", "Y axis"));
+        let single = units.len() <= 1;
+        let unit_response = ui.add_enabled_ui(!single, |ui| {
+            egui::ComboBox::from_id_salt((id, "unit"))
+                .selected_text(crate::model::quantity(&state.unit, en))
+                .show_ui(ui, |ui| {
+                    for u in units {
+                        let label = crate::model::quantity(&u, en);
+                        ui.selectable_value(&mut state.unit, u, label);
+                    }
+                });
+        })
+        .response;
+        let unit_help = tr(
+            en,
+            "Seçili ölçümlerin birimleri arasında geçiş yapar (V, Hz, s, %). Yalnızca gerilim ölçümü seçiliyse tek seçenek vardır.",
+            "Switches between the units of the selected measurements (V, Hz, s, %). With only voltage measurements there is a single choice.",
+        );
+        let _ = if single {
+            unit_response.on_disabled_hover_text(unit_help)
+        } else {
+            unit_response.on_hover_text(unit_help)
+        };
         if clock.is_some() {
             ui.checkbox(&mut state.clock, tr(en, "Gerçek saat", "Clock time"));
         }
@@ -207,10 +287,13 @@ fn plot_view(
             .changed()
         {
             state.follow = false;
+            state.all_time = false;
             state.request = Some((view_start, view_start + view_width));
         }
     });
-    let requested = if state.follow {
+    let requested = if state.follow && state.all_time {
+        Some((0., last.max(5.)))
+    } else if state.follow {
         Some(((last - state.window).max(0.), last.max(state.window)))
     } else {
         state.request.take()
@@ -266,15 +349,36 @@ fn plot_view(
         .show_x(false)
         .show_y(false)
         .label_formatter(|_, _| String::new())
-        .y_axis_label(&state.unit)
-        .x_axis_label(tr(en, "Süre [s]", "Time [s]"));
+        .y_axis_label(crate::model::quantity(&state.unit, en));
+    let clock_axis = state.clock && clock.is_some();
+    let (time_scale, time_label) = time_axis_unit(hi - lo, en);
+    if clock_axis {
+        plot = plot.x_axis_label(tr(en, "Saat", "Clock time"));
+    } else {
+        plot = plot
+            .x_axis_label(time_label)
+            .x_grid_spacer(egui_plot::uniform_grid_spacer(move |input| {
+                time_grid_steps(time_scale, input.base_step_size)
+            }))
+            .x_axis_formatter(move |mark, _| {
+                let v = mark.value / time_scale;
+                let v = if v.abs() < 5e-4 { 0. } else { v };
+                let s = format!("{v:.3}");
+                let s = s.trim_end_matches('0').trim_end_matches('.');
+                if en {
+                    s.to_owned()
+                } else {
+                    s.replace('.', ",")
+                }
+            });
+    }
     let has_serial = series.values().any(|s| s.serial && s.visible);
     if has_serial {
         plot = plot.custom_y_axes(vec![
-            AxisHints::new_y().label(state.unit.clone()),
+            AxisHints::new_y().label(crate::model::quantity(&state.unit, en)),
             AxisHints::new_y()
                 .placement(HPlacement::Right)
-                .label("Serial")
+                .label(tr(en, "Seri değer", "Serial value"))
                 .formatter(move |mark, _| format_value(rl + (mark.value - ylo) / serial_scale, "")),
         ]);
     }
@@ -298,7 +402,9 @@ fn plot_view(
             i.modifiers.ctrl || i.modifiers.command,
         )
     });
-    let mut hover = None;
+    // (pixel distance, signed pixel offset, key, unit, point, color)
+    type Hover = (f64, f64, String, String, [f64; 2], [u8; 3]);
+    let mut hover: Vec<Hover> = vec![];
     let mut interacting = false;
     let available_width = ui.available_width().max(1.);
     let response = plot.show(ui, |p| {
@@ -367,7 +473,8 @@ fn plot_view(
             }
         }
         let pointer = p.pointer_coordinate();
-        let mut best = f64::INFINITY;
+        // plot units per screen pixel on the Y axis, to compare distances in pixels
+        let y_per_px = bounds.height() / p.response().rect.height().max(1.) as f64;
         for s in series
             .values()
             .filter(|s| s.visible && (s.serial || s.unit == state.unit))
@@ -404,11 +511,8 @@ fn plot_view(
                 } else {
                     point[1]
                 };
-                let d = (raw_y - pointer.y).abs();
-                if d < best {
-                    best = d;
-                    hover = Some((s.key.clone(), s.unit.clone(), point, s.color));
-                }
+                let dy = (raw_y - pointer.y) / y_per_px.max(f64::MIN_POSITIVE);
+                hover.push((dy.abs(), dy, s.key.clone(), s.unit.clone(), point, s.color));
             }
         }
         if p.response().dragged() {
@@ -423,21 +527,43 @@ fn plot_view(
     state.bounds = [min[0], max[0], min[1], max[1]];
     if interacting {
         state.follow = false;
+        state.all_time = false;
     }
     if response.response.double_clicked() {
-        state.all(last);
+        state.all(last, live);
+    }
+    hover.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Lines closer than a few pixels to the nearest one overlap on screen (e.g. RMS and
+    // MEAN of a DC signal); list them all instead of guessing which one is meant.
+    if let Some(at) = hover.first().map(|h| h.1) {
+        hover.retain(|h| (h.1 - at).abs() <= 6.);
     }
     if response.response.hovered()
         && !response.response.dragged()
-        && let (Some((key, unit, point, color)), Some(pos)) = (hover, ui.ctx().pointer_hover_pos())
+        && let (Some((_, _, _, _, point, color)), Some(pos)) =
+            (hover.first().cloned(), ui.ctx().pointer_hover_pos())
     {
-        let text = format!(
-            "{key}\n{}: {:.3} s\n{}: {}",
+        let mut text = format!(
+            "{}: {}",
             tr(en, "Zaman", "Time"),
-            point[0],
-            tr(en, "Değer", "Value"),
-            format_value(point[1], &unit)
+            if clock_axis {
+                clock
+                    .and_then(|c| {
+                        chrono::DateTime::from_timestamp_millis(((c + point[0]) * 1000.) as i64)
+                    })
+                    .map(|t| {
+                        t.with_timezone(&chrono::Local)
+                            .format("%H:%M:%S%.3f")
+                            .to_string()
+                    })
+                    .unwrap_or_default()
+            } else {
+                crate::model::format_seconds(point[0], en)
+            }
         );
+        for (_, _, key, unit, p, _) in &hover {
+            text.push_str(&format!("\n{key}: {}", format_value(p[1], unit)));
+        }
         egui::Area::new(egui::Id::new((id, "cursor_info")))
             .order(egui::Order::Tooltip)
             .fade_in(false)
@@ -448,7 +574,7 @@ fn plot_view(
                 egui::Frame::popup(ui.style())
                     .stroke(egui::Stroke::new(1_f32, c(color)))
                     .show(ui, |ui| {
-                        ui.label(text);
+                        ui.add(egui::Label::new(text).extend());
                     });
             });
     }
@@ -469,7 +595,8 @@ pub struct ScopeApp {
     shared: SharedRun,
     series: BTreeMap<String, Series>,
     events: VecDeque<Event>,
-    logs: VecDeque<String>,
+    /// (clock, bilingual text); localized when drawn so a language switch applies at once.
+    logs: VecDeque<(String, String, bool)>,
     connected: bool,
     running: bool,
     test_active: bool,
@@ -613,6 +740,7 @@ impl ScopeApp {
         }
         self.events.retain(|e| e.kind != "mark");
         self.plot.follow = true;
+        self.plot.all_time = false;
     }
     fn theme(&self, ctx: &egui::Context) {
         let mut v = if self.config.dark {
@@ -672,10 +800,11 @@ impl ScopeApp {
         self.push_log(event);
     }
     fn push_log(&mut self, event: Event) {
-        self.logs.push_back(format!(
-            "{}  {}",
-            chrono::Local::now().format("%H:%M:%S"),
-            event.text
+        // Raw error texts (device replies, OS errors) are shown as they are.
+        self.logs.push_back((
+            chrono::Local::now().format("%H:%M:%S").to_string(),
+            event.text.clone(),
+            event.kind != "raw",
         ));
         self.events.push_back(event);
         while self.logs.len() > 5000 {
@@ -686,7 +815,7 @@ impl ScopeApp {
         }
     }
     fn connect_serial(&mut self, i: usize) {
-        self.serial_ui[i].state = tr(self.config.english, "Bağlanıyor…", "Connecting…").into();
+        self.serial_ui[i].state = "Bağlanıyor… / Connecting…".into();
         self.serial[i] = Some(SerialSession::start(
             i,
             self.config.serial[i].clone(),
@@ -708,7 +837,7 @@ impl ScopeApp {
                     self.device = id;
                     self.connected = true;
                     self.busy = false;
-                    self.status = tr(self.config.english, "Bağlandı", "Connected").into();
+                    self.status = "Bağlandı / Connected".into();
                 }
                 EngineEvent::State(s) => self.status = s,
                 EngineEvent::Started {
@@ -718,6 +847,7 @@ impl ScopeApp {
                     t,
                 } => {
                     if !resumed {
+                        self.plot.all_time = false;
                         self.series.clear();
                         for ui in &mut self.serial_ui {
                             for stats in ui.values.values_mut() {
@@ -735,6 +865,7 @@ impl ScopeApp {
                             s.add(t, f64::NAN, self.config.retention);
                         }
                     }
+                    self.config.record = stem.is_some();
                     self.stem = stem;
                     self.running = true;
                     self.test_active = true;
@@ -750,11 +881,15 @@ impl ScopeApp {
                     }
                 }
                 EngineEvent::Log(e) => self.log(e),
+                EngineEvent::Recording(stem) => {
+                    self.config.record = stem.is_some();
+                    self.stem = stem;
+                }
                 EngineEvent::Paused => {
                     self.running = false;
                     self.connected = false;
                     self.busy = false;
-                    self.status = tr(self.config.english, "Duraklatıldı", "Paused").into();
+                    self.status = "Duraklatıldı / Paused".into();
                 }
                 EngineEvent::Ended {
                     samples,
@@ -766,8 +901,7 @@ impl ScopeApp {
                     self.test_active = false;
                     self.connected = false;
                     self.busy = false;
-                    self.status =
-                        tr(self.config.english, "Test tamamlandı", "Test complete").into();
+                    self.status = "Test tamamlandı / Test complete".into();
                 }
                 EngineEvent::Screenshot(p) => {
                     self.status = p.display().to_string();
@@ -776,7 +910,7 @@ impl ScopeApp {
                     self.busy = false;
                     self.error = Some(e.clone());
                     let t = self.now();
-                    self.push_log(Event::new(t, "error", e));
+                    self.push_log(Event::new(t, "raw", e));
                 }
                 EngineEvent::Closed => {
                     self.running = false;
@@ -842,8 +976,7 @@ impl ScopeApp {
                 }
                 SerialEvent::Closed(i) => {
                     self.serial_ui[i].connected = false;
-                    self.serial_ui[i].state =
-                        tr(self.config.english, "Bağlı değil", "Disconnected").into();
+                    self.serial_ui[i].state = "Bağlı değil / Disconnected".into();
                 }
             }
         }
@@ -857,7 +990,7 @@ impl ScopeApp {
                 Ok(r) => {
                     self.analysis_key = r.series.keys().next().cloned().unwrap_or_default();
                     self.analysis_limits = None;
-                    self.viewer_plot.all(r.duration);
+                    self.viewer_plot.all(r.duration, false);
                     self.viewer = Some(r);
                     self.tab = 2;
                 }
@@ -1141,13 +1274,21 @@ impl ScopeApp {
                     }
                     self.events.retain(|e| e.kind != "mark");
                     self.plot.follow = true;
+                    self.plot.all_time = false;
                 }
-                ui.add_enabled_ui(!self.test_active, |ui| {
-                    ui.checkbox(
-                        &mut self.config.record,
-                        tr(en, "CSV kaydı", "CSV recording"),
-                    );
-                });
+                let toggled = ui
+                    .checkbox(&mut self.config.record, tr(en, "CSV kaydı", "CSV recording"))
+                    .on_hover_text(tr(
+                        en,
+                        "Test sırasında da açılabilir: o ana kadar ölçülen değerler de dosyaya yazılır.",
+                        "Can be switched on during a test: readings measured so far are written too.",
+                    ))
+                    .changed();
+                if toggled && self.test_active {
+                    // The checkbox follows the engine's answer (EngineEvent::Recording).
+                    self.engine.send(Command::Record(self.config.record));
+                    self.config.record = !self.config.record;
+                }
             });
         });
     }
@@ -1428,7 +1569,13 @@ impl ScopeApp {
                 tr(en, "Otomatik bağlan", "Auto connect"),
             );
         });
-        ui.label(RichText::new(&self.serial_ui[i].state).small());
+        ui.label(
+            RichText::new(crate::model::localize(
+                &self.serial_ui[i].state,
+                self.config.english,
+            ))
+            .small(),
+        );
         if old != serde_json::to_string(&self.config.serial[i]).unwrap_or_default()
             && let Some(s) = &self.serial[i]
         {
@@ -1500,7 +1647,7 @@ impl ScopeApp {
             .default_height(145.)
             .min_height(80.)
             .show_inside(ui, |ui| {
-                stats_table(ui, &self.series, en);
+                stats_table(ui, &self.series, en, true);
             });
         egui::TopBottomPanel::bottom("live_log")
             .resizable(true)
@@ -1516,11 +1663,19 @@ impl ScopeApp {
                         self.logs.clear();
                     }
                 });
+                // auto_shrink off: a shrinking list would make the panel snap back to its
+                // content height after the user resizes it.
                 egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
                     .stick_to_bottom(true)
                     .show_rows(ui, 18., self.logs.len(), |ui, r| {
                         for i in r {
-                            ui.monospace(&self.logs[i]);
+                            let (clock, text, bilingual) = &self.logs[i];
+                            ui.monospace(if *bilingual {
+                                format!("{clock}  {}", crate::model::localize(text, en))
+                            } else {
+                                format!("{clock}  {text}")
+                            });
                         }
                     });
             });
@@ -1536,6 +1691,7 @@ impl ScopeApp {
                 }
                 self.events.retain(|e| e.kind != "mark");
                 self.plot.follow = true;
+                self.plot.all_time = false;
             }
             ui.small(tr(
                 en,
@@ -1552,6 +1708,7 @@ impl ScopeApp {
             &mut self.plot,
             PlotOptions {
                 en,
+                live: true,
                 clock: None,
                 limits: if self.config.limit {
                     Some((
@@ -1608,7 +1765,7 @@ impl ScopeApp {
                 egui::ScrollArea::vertical()
                     .id_salt("viewer_statistics")
                     .max_height(160.)
-                    .show(ui, |ui| stats_table(ui, &recording.series, en));
+                    .show(ui, |ui| stats_table(ui, &recording.series, en, false));
             },
         );
         ui.horizontal_wrapped(|ui| {
@@ -1645,37 +1802,43 @@ impl ScopeApp {
                     ui.label(tr(en, "Olay filtresi", "Event filter"));
                     ui.text_edit_singleline(&mut self.event_filter);
                 });
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for event in recording.events.iter().filter(|e| {
-                        e.text
-                            .to_lowercase()
-                            .contains(&self.event_filter.to_lowercase())
-                    }) {
-                        let color = match event.kind.as_str() {
-                            "error" | "limit" | "analysis" => Color32::from_rgb(210, 106, 116),
-                            "mark" => Color32::from_rgb(99, 159, 226),
-                            "recovery" => Color32::from_rgb(82, 180, 137),
-                            _ => ui.visuals().text_color(),
-                        };
-                        if ui
-                            .selectable_label(
-                                false,
-                                RichText::new(format!(
-                                    "{:.2}s  +{:.2}s  {}  {}",
-                                    event.t, event.duration, event.text, event.value
-                                ))
-                                .color(color),
-                            )
-                            .clicked()
-                        {
-                            let w = event.duration.max(10.);
-                            let start = event.span().0;
-                            self.viewer_plot.follow = false;
-                            self.viewer_plot.request =
-                                Some(((start - w * 0.2).max(0.), start + w * 1.2));
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for event in recording.events.iter().filter(|e| {
+                            e.text
+                                .to_lowercase()
+                                .contains(&self.event_filter.to_lowercase())
+                        }) {
+                            let color = match event.kind.as_str() {
+                                "error" | "limit" | "analysis" => Color32::from_rgb(210, 106, 116),
+                                "mark" => Color32::from_rgb(99, 159, 226),
+                                "recovery" => Color32::from_rgb(82, 180, 137),
+                                _ => ui.visuals().text_color(),
+                            };
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    RichText::new(format!(
+                                        "{:.2}s  +{:.2}s  {}  {}",
+                                        event.t,
+                                        event.duration,
+                                        crate::model::localize(&event.text, en),
+                                        event.value
+                                    ))
+                                    .color(color),
+                                )
+                                .clicked()
+                            {
+                                let w = event.duration.max(10.);
+                                let start = event.span().0;
+                                self.viewer_plot.follow = false;
+                                self.viewer_plot.all_time = false;
+                                self.viewer_plot.request =
+                                    Some(((start - w * 0.2).max(0.), start + w * 1.2));
+                            }
                         }
-                    }
-                });
+                    });
             });
         plot_view(
             ui,
@@ -1685,6 +1848,7 @@ impl ScopeApp {
             &mut self.viewer_plot,
             PlotOptions {
                 en,
+                live: false,
                 clock: recording.start_clock,
                 limits: self.analysis_limits.clone(),
             },
@@ -1692,31 +1856,34 @@ impl ScopeApp {
     }
 }
 
-fn stats_table(ui: &mut egui::Ui, series: &BTreeMap<String, Series>, en: bool) {
-    egui::ScrollArea::both().show(ui, |ui| {
-        egui::Grid::new("stats_table")
-            .striped(true)
-            .min_col_width(110.)
-            .show(ui, |ui| {
-                for label in [
-                    tr(en, "Seri", "Series"),
-                    tr(en, "Son", "Last"),
-                    "Min",
-                    tr(en, "Maks", "Max"),
-                    tr(en, "Ortalama", "Mean"),
-                ] {
-                    ui.strong(label);
-                }
-                ui.end_row();
-                for s in series.values() {
-                    ui.label(RichText::new(format!("● {}", s.key)).color(c(s.color)));
-                    for v in [s.stats.last, s.stats.min, s.stats.max, s.stats.mean()] {
-                        ui.monospace(format_value(v, &s.unit));
+/// `fill`: take the whole panel so a resized panel keeps its size (see live_log).
+fn stats_table(ui: &mut egui::Ui, series: &BTreeMap<String, Series>, en: bool, fill: bool) {
+    egui::ScrollArea::both()
+        .auto_shrink([!fill, !fill])
+        .show(ui, |ui| {
+            egui::Grid::new("stats_table")
+                .striped(true)
+                .min_col_width(110.)
+                .show(ui, |ui| {
+                    for label in [
+                        tr(en, "Seri", "Series"),
+                        tr(en, "Son", "Last"),
+                        "Min",
+                        tr(en, "Maks", "Max"),
+                        tr(en, "Ortalama", "Mean"),
+                    ] {
+                        ui.strong(label);
                     }
                     ui.end_row();
-                }
-            });
-    });
+                    for s in series.values() {
+                        ui.label(RichText::new(format!("● {}", s.key)).color(c(s.color)));
+                        for v in [s.stats.last, s.stats.min, s.stats.max, s.stats.mean()] {
+                            ui.monospace(format_value(v, &s.unit));
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
 }
 
 impl eframe::App for ScopeApp {
@@ -1762,12 +1929,13 @@ impl eframe::App for ScopeApp {
         self.top(ctx);
         self.quick_actions(ctx);
         self.left(ctx);
+        let status = crate::model::localize(&self.status, en);
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(if self.closing {
                     tr(en, "Bağlantılar kapatılıyor…", "Closing connections…")
                 } else {
-                    &self.status
+                    &status
                 });
                 ui.separator();
                 ui.label(format!(
@@ -1914,6 +2082,30 @@ impl eframe::App for ScopeApp {
     }
 }
 
+/// Unit of the time axis for a visible span: seconds, minutes or hours.
+fn time_axis_unit(span: f64, en: bool) -> (f64, &'static str) {
+    if span > 3. * 3600. {
+        (3600., tr(en, "Zaman (saat)", "Time (hours)"))
+    } else if span > 300. {
+        (60., tr(en, "Zaman (dakika)", "Time (minutes)"))
+    } else {
+        (1., tr(en, "Zaman (saniye)", "Time (seconds)"))
+    }
+}
+/// Grid steps that are round numbers in the axis unit (e.g. 1, 5, 15 minutes).
+fn time_grid_steps(scale: f64, base: f64) -> [f64; 3] {
+    const NICE: [f64; 24] = [
+        0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1., 2., 5., 10., 15., 30., 60., 120.,
+        300., 600., 1200., 3000., 6000., 12000., 30000.,
+    ];
+    let i = NICE
+        .iter()
+        .position(|n| n * scale >= base)
+        .unwrap_or(NICE.len() - 1);
+    let at = |k: usize| NICE[k.min(NICE.len() - 1)] * scale;
+    [at(i), at(i + 2), at(i + 4)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1967,6 +2159,7 @@ mod tests {
                         &mut state,
                         PlotOptions {
                             en: frame % 2 == 0,
+                            live: true,
                             clock: None,
                             limits: Some(("V".into(), Some(0.002), Some(0.006))),
                         },
@@ -1976,8 +2169,8 @@ mod tests {
             assert!(!output.shapes.is_empty());
             saw_cursor_value |= output.shapes.iter().any(|shape| {
                 if let egui::epaint::Shape::Text(text) = &shape.shape {
-                    text.galley.job.text.contains("Value:")
-                        || text.galley.job.text.contains("Değer:")
+                    text.galley.job.text.contains("Time:")
+                        || text.galley.job.text.contains("Zaman:")
                 } else {
                     false
                 }
